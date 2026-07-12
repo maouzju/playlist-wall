@@ -76,6 +76,7 @@ const VOLUME_ASSIST_SYSTEM_THROTTLE_MS = 80
 const CONCERT_ARTIST_TITLE_MATCH_MIN_LENGTH = 2
 const CONCERT_ARTIST_FILTER_LIMIT = 80
 const QUICK_ADD_SEARCH_LIMIT = 10
+const COMMENTS_PAGE_SIZE = 20
 
 const TEXT = {
   tabOwned: '\u81ea\u5df1\u521b\u5efa',
@@ -343,6 +344,27 @@ const state = {
     lastPushedTrackId: null,
     fetchToken: 0,
   },
+  comments: {
+    open: false,
+    trackId: 0,
+    sortType: 99,
+    pageNo: 1,
+    cursor: '',
+    comments: [],
+    totalCount: 0,
+    hasMore: false,
+    loading: false,
+    loadingMore: false,
+    sending: false,
+    error: '',
+    requestToken: 0,
+    countRequestToken: 0,
+    countTrackId: 0,
+    countByTrackId: new Map(),
+    replyingTo: null,
+    pendingLikes: new Set(),
+    repliesByCommentId: new Map(),
+  },
   theme: loadStoredTheme(),
   settings: loadStoredSettings(),
   uiSession: loadUiSessionState(),
@@ -591,12 +613,14 @@ function createMockBridge() {
   const patchListeners = new Set()
   const subscribedPlaylistRemovalFailureListeners = new Set()
   const volumeAssistWheelListeners = new Set()
+  const lyricsWindowStateListeners = new Set()
   const aiChatEventListeners = new Set()
   const account = { userId: 1, nickname: '\u793a\u4f8b\u8d26\u53f7' }
   let loggedIn = !authRequired
   let qrChecks = 0
   let exploreRequestCount = 0
   let artistRequestCount = 0
+  let mockLyricsWindowOpen = params.get('lyricsOpen') === '1'
   const pendingRemovedSubscribedPlaylists = new Map()
   const localPlayCounts = {
     101001: 6,
@@ -623,6 +647,7 @@ function createMockBridge() {
     showLyricsButton: Object.prototype.hasOwnProperty.call(storedSettings, 'showLyricsButton')
       ? storedSettings.showLyricsButton !== false
       : true,
+    showCommentsButton: Boolean(storedSettings.showCommentsButton),
     artistTrackDisplayLimit: normalizeArtistTrackDisplayLimit(storedSettings.artistTrackDisplayLimit),
     collapsedPlaylistIds: normalizeCollapsedPlaylistIds(storedSettings.collapsedPlaylistIds),
     ownedPlaylistOrderIds: normalizePlaylistOrderIds(storedSettings.ownedPlaylistOrderIds),
@@ -686,6 +711,68 @@ function createMockBridge() {
       exploreRequestCount,
       artistRequestCount,
     }
+  }
+  let nextMockCommentId = 9000
+  const mockCommentsBySong = new Map()
+  const mockRepliesByCommentId = new Map()
+  const getMockSongComments = (songId) => {
+    const normalizedSongId = Number(songId || 0)
+    if (!mockCommentsBySong.has(normalizedSongId)) {
+      const comments = [
+        {
+          commentId: nextMockCommentId++,
+          content: '第一次听到这里就记住了。',
+          time: Date.now() - 3600000,
+          timeStr: '1小时前',
+          liked: false,
+          likedCount: 28,
+          user: { userId: 201, nickname: '云村听众', avatarUrl: '' },
+          beReplied: [],
+          replyCount: 2,
+          ipLocation: '上海',
+        },
+        {
+          commentId: nextMockCommentId++,
+          content: '适合戴着耳机慢慢听。',
+          time: Date.now() - 7200000,
+          timeStr: '2小时前',
+          liked: true,
+          likedCount: 12,
+          user: { userId: 202, nickname: '晚风', avatarUrl: '' },
+          beReplied: [],
+          replyCount: 0,
+          ipLocation: '浙江',
+        },
+      ]
+      mockCommentsBySong.set(normalizedSongId, comments)
+      mockRepliesByCommentId.set(comments[0].commentId, [
+        {
+          commentId: nextMockCommentId++,
+          content: '同感，前奏一出来就很有画面。',
+          time: Date.now() - 1800000,
+          timeStr: '30分钟前',
+          liked: false,
+          likedCount: 3,
+          user: { userId: 203, nickname: '纸飞机', avatarUrl: '' },
+          beReplied: [],
+          replyCount: 0,
+          ipLocation: '北京',
+        },
+        {
+          commentId: nextMockCommentId++,
+          content: '已经加入循环列表了。',
+          time: Date.now() - 900000,
+          timeStr: '15分钟前',
+          liked: false,
+          likedCount: 1,
+          user: { userId: 204, nickname: '循环播放', avatarUrl: '' },
+          beReplied: [],
+          replyCount: 0,
+          ipLocation: '广东',
+        },
+      ])
+    }
+    return mockCommentsBySong.get(normalizedSongId)
   }
   const buildMockPlaylistSummary = (playlist) => ({
     id: Number(playlist?.id || 0),
@@ -965,6 +1052,7 @@ function createMockBridge() {
         cacheDirectory: typeof storedPreferences.cacheDirectory === 'string' ? storedPreferences.cacheDirectory : '',
         volumeAssist: normalizeVolumeAssistSettings(storedPreferences.volumeAssist),
         showLyricsButton: storedPreferences.showLyricsButton !== false,
+        showCommentsButton: Boolean(storedPreferences.showCommentsButton),
         artistTrackDisplayLimit: normalizeArtistTrackDisplayLimit(storedPreferences.artistTrackDisplayLimit),
         collapsedPlaylistIds: normalizeCollapsedPlaylistIds(storedPreferences.collapsedPlaylistIds),
         ownedPlaylistOrderIds: normalizePlaylistOrderIds(storedPreferences.ownedPlaylistOrderIds),
@@ -994,6 +1082,9 @@ function createMockBridge() {
         showLyricsButton: preferences?.showLyricsButton !== undefined
           ? preferences.showLyricsButton !== false
           : storedPreferences.showLyricsButton !== false,
+        showCommentsButton: preferences?.showCommentsButton !== undefined
+          ? Boolean(preferences.showCommentsButton)
+          : Boolean(storedPreferences.showCommentsButton),
         artistTrackDisplayLimit: normalizeArtistTrackDisplayLimit(
           preferences?.artistTrackDisplayLimit ?? storedPreferences.artistTrackDisplayLimit
         ),
@@ -1019,6 +1110,7 @@ function createMockBridge() {
           cacheDirectory: typeof storedPreferences.cacheDirectory === 'string' ? storedPreferences.cacheDirectory : '',
           volumeAssist: normalizeVolumeAssistSettings(storedPreferences.volumeAssist),
           showLyricsButton: storedPreferences.showLyricsButton !== false,
+          showCommentsButton: Boolean(storedPreferences.showCommentsButton),
           artistTrackDisplayLimit: normalizeArtistTrackDisplayLimit(storedPreferences.artistTrackDisplayLimit),
           collapsedPlaylistIds: normalizeCollapsedPlaylistIds(storedPreferences.collapsedPlaylistIds),
           ownedPlaylistOrderIds: normalizePlaylistOrderIds(storedPreferences.ownedPlaylistOrderIds),
@@ -1211,6 +1303,84 @@ function createMockBridge() {
         uniqueTracks.push(track)
       }
       return { ok: true, tracks: uniqueTracks.slice(0, limit) }
+    },
+    getSongComments: async (songId, options = {}) => {
+      const pageSize = Math.max(1, Number(options?.pageSize || COMMENTS_PAGE_SIZE))
+      const pageNo = Math.max(1, Number(options?.pageNo || 1))
+      const sortType = Number(options?.sortType || 99)
+      const source = getMockSongComments(songId).slice()
+      if (sortType === 2) {
+        source.sort((left, right) => Number(right.likedCount || 0) - Number(left.likedCount || 0))
+      } else if (sortType === 3) {
+        source.sort((left, right) => Number(right.time || 0) - Number(left.time || 0))
+      }
+      const offset = (pageNo - 1) * pageSize
+      return {
+        ok: true,
+        comments: source.slice(offset, offset + pageSize),
+        totalCount: source.length,
+        hasMore: offset + pageSize < source.length,
+        cursor: String(offset + pageSize),
+        sortType,
+      }
+    },
+    getSongCommentReplies: async (_songId, commentId, options = {}) => {
+      const replies = (mockRepliesByCommentId.get(Number(commentId || 0)) || []).slice()
+      const limit = Math.max(1, Number(options?.limit || COMMENTS_PAGE_SIZE))
+      return {
+        ok: true,
+        comments: replies.slice(0, limit),
+        totalCount: replies.length,
+        hasMore: replies.length > limit,
+        time: replies.at(-1)?.time || -1,
+      }
+    },
+    likeSongComment: async (songId, commentId, liked) => {
+      const normalizedCommentId = Number(commentId || 0)
+      const allComments = [
+        ...getMockSongComments(songId),
+        ...[...mockRepliesByCommentId.values()].flat(),
+      ]
+      const comment = allComments.find((item) => Number(item.commentId || 0) === normalizedCommentId)
+      if (!comment) {
+        return { ok: false, error: '评论不存在' }
+      }
+      if (comment.liked !== Boolean(liked)) {
+        comment.liked = Boolean(liked)
+        comment.likedCount = Math.max(0, Number(comment.likedCount || 0) + (liked ? 1 : -1))
+      }
+      return { ok: true, liked: Boolean(liked) }
+    },
+    sendSongComment: async (songId, content, options = {}) => {
+      const normalizedContent = String(content || '').trim()
+      if (!normalizedContent) {
+        return { ok: false, error: '请先输入评论内容' }
+      }
+      const replyToCommentId = Number(options?.replyToCommentId || 0)
+      const comment = {
+        commentId: nextMockCommentId++,
+        content: normalizedContent,
+        time: Date.now(),
+        timeStr: '刚刚',
+        liked: false,
+        likedCount: 0,
+        user: { userId: account.userId, nickname: account.nickname, avatarUrl: '' },
+        beReplied: [],
+        replyCount: 0,
+        ipLocation: '本地',
+      }
+      if (replyToCommentId > 0) {
+        const replies = mockRepliesByCommentId.get(replyToCommentId) || []
+        replies.unshift(comment)
+        mockRepliesByCommentId.set(replyToCommentId, replies)
+        const parent = getMockSongComments(songId).find((item) => Number(item.commentId || 0) === replyToCommentId)
+        if (parent) {
+          parent.replyCount = Number(parent.replyCount || 0) + 1
+        }
+      } else {
+        getMockSongComments(songId).unshift(comment)
+      }
+      return { ok: true, comment }
     },
     getOwnedPlaylistSummary: async (playlistId) => {
       const normalizedPlaylistId = Number(playlistId || 0)
@@ -1499,6 +1669,28 @@ function createMockBridge() {
     onVolumeAssistWheel: (callback) => {
       volumeAssistWheelListeners.add(callback)
       return () => volumeAssistWheelListeners.delete(callback)
+    },
+    getLyricsPrefs: async () => ({
+      ok: true,
+      lyrics: { enabled: mockLyricsWindowOpen },
+      locked: false,
+      enabled: mockLyricsWindowOpen,
+    }),
+    toggleLyricsWindow: async (payload = {}) => {
+      mockLyricsWindowOpen = typeof payload?.enabled === 'boolean'
+        ? payload.enabled
+        : !mockLyricsWindowOpen
+      window.__mockLyricsToggleCalls = Array.isArray(window.__mockLyricsToggleCalls)
+        ? [...window.__mockLyricsToggleCalls, mockLyricsWindowOpen]
+        : [mockLyricsWindowOpen]
+      for (const listener of lyricsWindowStateListeners) {
+        listener({ enabled: mockLyricsWindowOpen })
+      }
+      return { ok: true, enabled: mockLyricsWindowOpen }
+    },
+    onLyricsWindowState: (callback) => {
+      lyricsWindowStateListeners.add(callback)
+      return () => lyricsWindowStateListeners.delete(callback)
     },
     detectAiCli: async (provider, cliPath = '') => {
       window.__mockDetectAiCliCalls = Array.isArray(window.__mockDetectAiCliCalls)
@@ -2391,6 +2583,7 @@ function cacheRefs() {
   refs.volumeAssistTargetSelect = document.getElementById('volume-assist-target-select')
   refs.volumeAssistStatus = document.getElementById('volume-assist-status')
   refs.lyricsButtonToggle = document.getElementById('lyrics-button-toggle')
+  refs.commentsButtonToggle = document.getElementById('comments-button-toggle')
   refs.settingsCacheDirectoryValue = document.getElementById('settings-cache-directory-value')
   refs.settingsCacheDirectoryStatus = document.getElementById('settings-cache-directory-status')
   refs.settingsCacheDirectoryChooseBtn = document.getElementById('settings-cache-directory-choose-btn')
@@ -2431,6 +2624,8 @@ function cacheRefs() {
   refs.nextBtn = document.getElementById('next-btn')
   refs.shuffleBtn = document.getElementById('shuffle-btn')
   refs.repeatBtn = document.getElementById('repeat-btn')
+  refs.commentsBtn = document.getElementById('comments-btn')
+  refs.playerCommentsCount = document.getElementById('player-comments-count')
   refs.lyricsBtn = document.getElementById('lyrics-btn')
   refs.lyricsMenu = document.getElementById('lyrics-menu')
   refs.lyricsMenuToggleLock = document.getElementById('lyrics-menu-toggle-lock')
@@ -2441,6 +2636,25 @@ function cacheRefs() {
   refs.totalTime = document.getElementById('player-time-total')
   refs.volumeRange = document.getElementById('volume-range')
   refs.toastWrap = document.getElementById('toast-wrap')
+  refs.commentsBackdrop = document.getElementById('comments-backdrop')
+  refs.commentsPanel = document.getElementById('comments-panel')
+  refs.commentsCloseBtn = document.getElementById('comments-close-btn')
+  refs.commentsTrackCover = document.getElementById('comments-track-cover')
+  refs.commentsTitle = document.getElementById('comments-title')
+  refs.commentsTrackMeta = document.getElementById('comments-track-meta')
+  refs.commentsSort = document.getElementById('comments-sort')
+  refs.commentsTotal = document.getElementById('comments-total')
+  refs.commentsBody = document.getElementById('comments-body')
+  refs.commentsStatus = document.getElementById('comments-status')
+  refs.commentsList = document.getElementById('comments-list')
+  refs.commentsLoadMoreBtn = document.getElementById('comments-load-more-btn')
+  refs.commentsComposer = document.getElementById('comments-composer')
+  refs.commentsReplying = document.getElementById('comments-replying')
+  refs.commentsReplyingLabel = document.getElementById('comments-replying-label')
+  refs.commentsReplyingCancel = document.getElementById('comments-replying-cancel')
+  refs.commentsInput = document.getElementById('comments-input')
+  refs.commentsInputCount = document.getElementById('comments-input-count')
+  refs.commentsSendBtn = document.getElementById('comments-send-btn')
   // AI 助手：设置区控件
   refs.aiEnabledToggle = document.getElementById('ai-enabled-toggle')
   refs.aiSettingsBlock = document.getElementById('ai-settings-block')
@@ -2543,6 +2757,7 @@ function bindEvents() {
   refs.volumeAssistTargetSelect.addEventListener('change', handleSettingsChange)
   refs.volumeAssistHotkeyBtn.addEventListener('click', startVolumeAssistHotkeyRecording)
   refs.lyricsButtonToggle.addEventListener('change', handleSettingsChange)
+  refs.commentsButtonToggle.addEventListener('change', handleSettingsChange)
   refs.settingsCacheDirectoryChooseBtn.addEventListener('click', () => {
     void chooseCacheDirectory()
   })
@@ -2638,6 +2853,22 @@ function bindEvents() {
     renderPlayer()
   })
   refs.repeatBtn.addEventListener('click', cycleRepeatMode)
+  refs.commentsBtn.addEventListener('click', () => {
+    void openCommentsPanel()
+  })
+  refs.commentsBackdrop.addEventListener('click', closeCommentsPanel)
+  refs.commentsCloseBtn.addEventListener('click', closeCommentsPanel)
+  refs.commentsSort.addEventListener('click', handleCommentsSortClick)
+  refs.commentsList.addEventListener('click', handleCommentsListClick)
+  refs.commentsLoadMoreBtn.addEventListener('click', () => {
+    void loadSongComments({ append: true })
+  })
+  refs.commentsComposer.addEventListener('submit', (event) => {
+    event.preventDefault()
+    void submitSongComment()
+  })
+  refs.commentsInput.addEventListener('input', renderCommentsComposer)
+  refs.commentsReplyingCancel.addEventListener('click', clearCommentReplyTarget)
   if (refs.lyricsBtn) {
     refs.lyricsBtn.addEventListener('click', handleLyricsButtonClick)
     refs.lyricsBtn.addEventListener('contextmenu', handleLyricsButtonContextMenu)
@@ -2760,17 +2991,8 @@ function wireBridge() {
     appBridge.onVolumeAssistWheel((payload) => handleGlobalVolumeAssistWheel(payload))
   }
   if (appBridge && typeof appBridge.onLyricsWindowState === 'function') {
-    appBridge.onLyricsWindowState((payload) => {
-      const enabled = Boolean(payload?.enabled)
-      state.lyrics.windowOpen = enabled
-      if (refs.lyricsBtn) {
-        refs.lyricsBtn.dataset.active = enabled ? 'true' : 'false'
-      }
-      if (enabled) {
-        state.lyrics.lastPushedTrackId = null
-        void pushLyricsForCurrentTrack()
-      }
-    })
+    appBridge.onLyricsWindowState(applyLyricsWindowState)
+    void syncLyricsWindowState()
   }
   if (appBridge && typeof appBridge.onAiChatEvent === 'function') {
     appBridge.onAiChatEvent((payload) => handleAiChatEvent(payload))
@@ -2959,6 +3181,7 @@ function isInteractiveOverlayOpen() {
     || (refs.directSongPanel && !refs.directSongPanel.classList.contains('hidden'))
     || (refs.contextMenu && !refs.contextMenu.classList.contains('hidden'))
     || (refs.lyricsMenu && !refs.lyricsMenu.classList.contains('hidden'))
+    || Boolean(state.comments.open)
   )
 }
 
@@ -4613,6 +4836,7 @@ function resetAppState() {
   closeContextMenu()
   hideAlbumHoverPreview()
   closePlaylistEditor()
+  closeCommentsPanel()
   dismissPlaylistUndoNotice()
   cancelWallRenderWork()
   state.account = null
@@ -12312,6 +12536,7 @@ function renderPlayer() {
   const track = getCurrentTrack()
   refs.locateCurrentBtn.disabled = !track || !state.queuePlaylistId
   syncPlayerButtonState(Boolean(track))
+  syncCommentsButtonForCurrentTrack(track)
   if (!track) {
     updatePlayerCover(null)
     refs.playerTitle.textContent = TEXT.notPlaying
@@ -12394,6 +12619,10 @@ function shouldShowLyricsButton() {
   return state.settings.showLyricsButton !== false
 }
 
+function shouldShowCommentsButton() {
+  return Boolean(state.settings.showCommentsButton)
+}
+
 function syncLyricsButtonVisibility() {
   if (!refs.lyricsBtn) return
   const visible = shouldShowLyricsButton()
@@ -12405,6 +12634,391 @@ function syncLyricsButtonVisibility() {
       refs.lyricsBtn.blur()
     }
   }
+}
+
+function renderSongComments(comments) {
+  return comments.map((comment) => renderSongComment(comment)).join('')
+}
+
+function renderSongComment(comment) {
+  const commentId = Number(comment?.commentId || 0)
+  const nickname = comment?.user?.nickname || '网易云用户'
+  const avatar = comment?.user?.avatarUrl
+    ? `<img class="comment-avatar" src="${escapeHtml(comment.user.avatarUrl)}" alt="">`
+    : `<div class="comment-avatar comment-avatar--empty">${escapeHtml(nickname.slice(0, 1) || '云')}</div>`
+  const references = (comment?.beReplied || []).map((reference) => `
+    <div class="comment-reference"><b>@${escapeHtml(reference?.user?.nickname || '网易云用户')}</b>：${escapeHtml(reference?.content || '该评论已删除')}</div>
+  `).join('')
+  const replyState = state.comments.repliesByCommentId.get(commentId)
+  const replyCount = Math.max(Number(comment?.replyCount || 0), Number(replyState?.totalCount || 0))
+  const replyLabel = replyState?.loading
+    ? '正在加载回复...'
+    : replyState?.error
+      ? '回复加载失败，点击重试'
+      : replyState?.comments?.length
+        ? (replyState.hasMore ? '查看更多回复' : '收起回复')
+        : `查看 ${formatNumber(replyCount)} 条回复`
+  const replies = replyState?.comments?.length
+    ? `<div class="comment-replies">${replyState.comments.map((reply) => renderSongCommentReply(reply, commentId)).join('')}</div>`
+    : ''
+  const timeText = formatSongCommentTime(comment)
+  const locationText = comment?.ipLocation ? ` · ${escapeHtml(comment.ipLocation)}` : ''
+  const likePending = state.comments.pendingLikes.has(commentId)
+  return `
+    <article class="comment-item" data-comment-id="${commentId}">
+      ${avatar}
+      <div class="comment-copy">
+        <div class="comment-author">${escapeHtml(nickname)}</div>
+        <div class="comment-content">${escapeHtml(comment?.content || '')}</div>
+        ${references}
+        <div class="comment-footer">
+          <span>${escapeHtml(timeText)}${locationText}</span>
+          <span class="comment-spacer"></span>
+          <button class="comment-action" type="button" data-comment-action="reply" data-comment-id="${commentId}" data-comment-root-id="${commentId}">回复</button>
+          <button class="comment-action${comment?.liked ? ' is-active' : ''}" type="button" data-comment-action="like" data-comment-id="${commentId}" ${likePending ? 'disabled' : ''}>${comment?.liked ? '♥' : '♡'} ${formatNumber(comment?.likedCount || 0)}</button>
+        </div>
+        ${replyCount > 0 ? `<button class="comment-action" type="button" data-comment-action="replies" data-comment-id="${commentId}">${replyLabel}</button>` : ''}
+        ${replies}
+      </div>
+    </article>
+  `
+}
+
+function renderSongCommentReply(reply, rootCommentId) {
+  const commentId = Number(reply?.commentId || 0)
+  const nickname = reply?.user?.nickname || '网易云用户'
+  const reference = (reply?.beReplied || [])[0]
+  const likePending = state.comments.pendingLikes.has(commentId)
+  return `
+    <div class="comment-reply-item" data-comment-id="${commentId}">
+      <span class="comment-reply-author">${escapeHtml(nickname)}</span>：
+      ${reference ? `<span class="comment-reference-inline">回复 @${escapeHtml(reference?.user?.nickname || '网易云用户')}：</span>` : ''}
+      <span>${escapeHtml(reply?.content || '')}</span>
+      <div class="comment-reply-meta">
+        ${escapeHtml(formatSongCommentTime(reply))}${reply?.ipLocation ? ` · ${escapeHtml(reply.ipLocation)}` : ''}
+        <button class="comment-action" type="button" data-comment-action="reply" data-comment-id="${commentId}" data-comment-root-id="${rootCommentId}">回复</button>
+        <button class="comment-action${reply?.liked ? ' is-active' : ''}" type="button" data-comment-action="like" data-comment-id="${commentId}" ${likePending ? 'disabled' : ''}>${reply?.liked ? '♥' : '♡'} ${formatNumber(reply?.likedCount || 0)}</button>
+      </div>
+    </div>
+  `
+}
+
+function formatSongCommentTime(comment) {
+  if (comment?.timeStr) {
+    return String(comment.timeStr)
+  }
+  const timestamp = Number(comment?.time || 0)
+  if (!timestamp) {
+    return ''
+  }
+  try {
+    return new Intl.DateTimeFormat('zh-CN', {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    }).format(new Date(timestamp))
+  } catch {
+    return ''
+  }
+}
+
+async function loadSongComments({ append = false } = {}) {
+  const trackId = state.comments.trackId
+  if (
+    !state.comments.open
+    || trackId <= 0
+    || !appBridge
+    || typeof appBridge.getSongComments !== 'function'
+    || state.comments.loading
+    || state.comments.loadingMore
+  ) {
+    return
+  }
+
+  const token = ++state.comments.requestToken
+  const pageNo = append ? state.comments.pageNo + 1 : 1
+  state.comments.loading = !append
+  state.comments.loadingMore = append
+  state.comments.error = ''
+  renderCommentsPanel()
+
+  let result = null
+  try {
+    result = await appBridge.getSongComments(trackId, {
+      pageNo,
+      pageSize: COMMENTS_PAGE_SIZE,
+      sortType: state.comments.sortType,
+      cursor: append ? state.comments.cursor : '',
+    })
+  } catch (error) {
+    result = { ok: false, error: error?.message || String(error) }
+  }
+
+  if (token !== state.comments.requestToken || trackId !== state.comments.trackId) {
+    return
+  }
+  state.comments.loading = false
+  state.comments.loadingMore = false
+  if (!result?.ok) {
+    state.comments.error = result?.error || '评论加载失败'
+    renderCommentsPanel()
+    return
+  }
+
+  const incoming = Array.isArray(result.comments) ? result.comments : []
+  state.comments.comments = append
+    ? dedupeSongComments([...state.comments.comments, ...incoming])
+    : dedupeSongComments(incoming)
+  state.comments.pageNo = pageNo
+  state.comments.cursor = String(result.cursor || '')
+  state.comments.totalCount = Math.max(state.comments.comments.length, Number(result.totalCount || 0))
+  state.comments.hasMore = Boolean(result.hasMore)
+  state.comments.countByTrackId.set(trackId, state.comments.totalCount)
+  syncCommentsButtonForCurrentTrack()
+  renderCommentsPanel()
+}
+
+function dedupeSongComments(comments) {
+  const seen = new Set()
+  return comments.filter((comment) => {
+    const commentId = Number(comment?.commentId || 0)
+    if (commentId <= 0 || seen.has(commentId)) {
+      return false
+    }
+    seen.add(commentId)
+    return true
+  })
+}
+
+function handleCommentsSortClick(event) {
+  const button = event.target instanceof Element
+    ? event.target.closest('[data-comments-sort]')
+    : null
+  if (!button || state.comments.loading) {
+    return
+  }
+  const sortType = Number(button.getAttribute('data-comments-sort') || 99)
+  if (![2, 3, 99].includes(sortType) || sortType === state.comments.sortType) {
+    return
+  }
+  state.comments.sortType = sortType
+  state.comments.pageNo = 1
+  state.comments.cursor = ''
+  state.comments.comments = []
+  state.comments.hasMore = false
+  state.comments.repliesByCommentId = new Map()
+  renderCommentsPanel()
+  void loadSongComments()
+}
+
+function handleCommentsListClick(event) {
+  const button = event.target instanceof Element
+    ? event.target.closest('[data-comment-action]')
+    : null
+  if (!button) {
+    return
+  }
+  const action = button.getAttribute('data-comment-action')
+  const commentId = Number(button.getAttribute('data-comment-id') || 0)
+  const rootCommentId = Number(button.getAttribute('data-comment-root-id') || commentId)
+  if (action === 'like') {
+    void toggleSongCommentLike(commentId)
+  } else if (action === 'reply') {
+    setCommentReplyTarget(commentId, rootCommentId)
+  } else if (action === 'replies') {
+    void toggleSongCommentReplies(commentId)
+  }
+}
+
+function findSongComment(commentId) {
+  const normalizedCommentId = Number(commentId || 0)
+  const topLevel = state.comments.comments.find((comment) => Number(comment?.commentId || 0) === normalizedCommentId)
+  if (topLevel) {
+    return topLevel
+  }
+  for (const replyState of state.comments.repliesByCommentId.values()) {
+    const reply = (replyState?.comments || []).find((comment) => Number(comment?.commentId || 0) === normalizedCommentId)
+    if (reply) {
+      return reply
+    }
+  }
+  return null
+}
+
+function setCommentReplyTarget(commentId, rootCommentId = commentId) {
+  const comment = findSongComment(commentId)
+  if (!comment) {
+    return
+  }
+  state.comments.replyingTo = {
+    commentId: Number(commentId),
+    rootCommentId: Number(rootCommentId),
+    nickname: comment?.user?.nickname || '网易云用户',
+  }
+  renderCommentsComposer()
+  refs.commentsInput.focus()
+}
+
+function clearCommentReplyTarget() {
+  state.comments.replyingTo = null
+  renderCommentsComposer()
+}
+
+function getSongCommentContainer(commentId) {
+  const normalizedCommentId = Number(commentId || 0)
+  const topIndex = state.comments.comments.findIndex((comment) => Number(comment?.commentId || 0) === normalizedCommentId)
+  if (topIndex >= 0) {
+    return { comments: state.comments.comments, index: topIndex }
+  }
+  for (const replyState of state.comments.repliesByCommentId.values()) {
+    const index = (replyState?.comments || []).findIndex((comment) => Number(comment?.commentId || 0) === normalizedCommentId)
+    if (index >= 0) {
+      return { comments: replyState.comments, index }
+    }
+  }
+  return null
+}
+
+async function toggleSongCommentLike(commentId) {
+  if (state.comments.pendingLikes.has(commentId) || typeof appBridge?.likeSongComment !== 'function') {
+    return
+  }
+  const container = getSongCommentContainer(commentId)
+  if (!container) {
+    return
+  }
+  const previous = container.comments[container.index]
+  const liked = !previous.liked
+  container.comments[container.index] = {
+    ...previous,
+    liked,
+    likedCount: Math.max(0, Number(previous.likedCount || 0) + (liked ? 1 : -1)),
+  }
+  state.comments.pendingLikes.add(commentId)
+  renderCommentsPanel()
+
+  let result = null
+  try {
+    result = await appBridge.likeSongComment(state.comments.trackId, commentId, liked)
+  } catch (error) {
+    result = { ok: false, error: error?.message || String(error) }
+  }
+  state.comments.pendingLikes.delete(commentId)
+  if (!result?.ok) {
+    const currentContainer = getSongCommentContainer(commentId)
+    if (currentContainer) {
+      currentContainer.comments[currentContainer.index] = previous
+    }
+    showToast(result?.error || '评论点赞失败', 'error')
+  }
+  renderCommentsPanel()
+}
+
+async function toggleSongCommentReplies(commentId) {
+  const current = state.comments.repliesByCommentId.get(commentId)
+  if (current?.comments?.length && !current.hasMore) {
+    state.comments.repliesByCommentId.delete(commentId)
+    renderCommentsPanel()
+    return
+  }
+  await loadSongCommentReplies(commentId, { append: Boolean(current?.comments?.length) })
+}
+
+async function loadSongCommentReplies(commentId, { append = false } = {}) {
+  if (!appBridge || typeof appBridge.getSongCommentReplies !== 'function') {
+    return
+  }
+  const previous = state.comments.repliesByCommentId.get(commentId) || {
+    comments: [],
+    totalCount: 0,
+    hasMore: false,
+    time: -1,
+    loading: false,
+    error: '',
+  }
+  if (previous.loading) {
+    return
+  }
+  const nextState = { ...previous, loading: true, error: '' }
+  state.comments.repliesByCommentId.set(commentId, nextState)
+  renderCommentsPanel()
+
+  let result = null
+  try {
+    result = await appBridge.getSongCommentReplies(state.comments.trackId, commentId, {
+      limit: COMMENTS_PAGE_SIZE,
+      time: append ? previous.time : -1,
+    })
+  } catch (error) {
+    result = { ok: false, error: error?.message || String(error) }
+  }
+  if (!result?.ok) {
+    state.comments.repliesByCommentId.set(commentId, {
+      ...previous,
+      loading: false,
+      error: result?.error || '回复加载失败',
+    })
+    renderCommentsPanel()
+    return
+  }
+
+  const incoming = Array.isArray(result.comments) ? result.comments : []
+  state.comments.repliesByCommentId.set(commentId, {
+    comments: append ? dedupeSongComments([...previous.comments, ...incoming]) : dedupeSongComments(incoming),
+    totalCount: Math.max(incoming.length, Number(result.totalCount || 0)),
+    hasMore: Boolean(result.hasMore),
+    time: Number(result.time ?? incoming.at(-1)?.time ?? -1),
+    loading: false,
+    error: '',
+  })
+  renderCommentsPanel()
+}
+
+async function submitSongComment() {
+  const content = String(refs.commentsInput.value || '').trim()
+  if (!content || state.comments.sending || typeof appBridge?.sendSongComment !== 'function') {
+    return
+  }
+  const replyingTo = state.comments.replyingTo
+  state.comments.sending = true
+  renderCommentsComposer()
+
+  let result = null
+  try {
+    result = await appBridge.sendSongComment(state.comments.trackId, content, {
+      replyToCommentId: replyingTo?.commentId || 0,
+    })
+  } catch (error) {
+    result = { ok: false, error: error?.message || String(error) }
+  }
+  state.comments.sending = false
+  if (!result?.ok) {
+    showToast(result?.error || '发布评论失败', 'error')
+    renderCommentsComposer()
+    return
+  }
+
+  refs.commentsInput.value = ''
+  state.comments.replyingTo = null
+  state.comments.totalCount += 1
+  state.comments.countByTrackId.set(state.comments.trackId, state.comments.totalCount)
+  if (replyingTo) {
+    const rootComment = findSongComment(replyingTo.rootCommentId)
+    if (rootComment) {
+      rootComment.replyCount = Number(rootComment.replyCount || 0) + 1
+    }
+    state.comments.repliesByCommentId.delete(replyingTo.rootCommentId)
+    await loadSongCommentReplies(replyingTo.rootCommentId)
+  } else if (result.comment) {
+    state.comments.comments = dedupeSongComments([result.comment, ...state.comments.comments])
+  } else {
+    await loadSongComments()
+  }
+  syncCommentsButtonForCurrentTrack()
+  renderCommentsPanel()
+  showToast(replyingTo ? '回复已发送' : '评论已发布')
 }
 
 function getVolumeAssistSettings() {
@@ -12453,6 +13067,229 @@ function renderCacheDirectorySettings() {
   }
   if (refs.settingsCacheDirectoryResetBtn) {
     refs.settingsCacheDirectoryResetBtn.disabled = Boolean(info.busy || info.usesDefault)
+  }
+}
+
+function getCommentsTrackId(track = getCurrentTrack()) {
+  const trackId = Math.trunc(Number(track?.playbackTrackId || track?.id || 0))
+  return Number.isSafeInteger(trackId) && trackId > 0 ? trackId : 0
+}
+
+function formatCommentsCountBadge(value) {
+  const count = Math.max(0, Math.trunc(Number(value || 0)))
+  if (count >= 100000) {
+    return `${Math.floor(count / 10000)}万+`
+  }
+  if (count >= 10000) {
+    return `${(count / 10000).toFixed(1).replace(/\.0$/, '')}万`
+  }
+  if (count >= 1000) {
+    return '999+'
+  }
+  return String(count)
+}
+
+function syncCommentsButtonForCurrentTrack(track = getCurrentTrack()) {
+  if (!refs.commentsBtn || !refs.playerCommentsCount) {
+    return
+  }
+
+  const visible = shouldShowCommentsButton()
+  const trackId = getCommentsTrackId(track)
+  refs.commentsBtn.classList.toggle('hidden', !visible)
+  refs.commentsBtn.setAttribute('aria-hidden', visible ? 'false' : 'true')
+  refs.commentsBtn.disabled = !trackId
+
+  if (!visible) {
+    refs.playerCommentsCount.textContent = '0'
+    return
+  }
+
+  if (!trackId) {
+    refs.playerCommentsCount.textContent = '0'
+    refs.commentsBtn.title = '请先播放一首网易云歌曲'
+    if (state.comments.open) {
+      closeCommentsPanel()
+    }
+    return
+  }
+
+  const cachedCount = state.comments.countByTrackId.get(trackId)
+  refs.playerCommentsCount.textContent = cachedCount === undefined
+    ? '…'
+    : formatCommentsCountBadge(cachedCount)
+  refs.commentsBtn.title = cachedCount === undefined
+    ? '正在读取评论数'
+    : `评论（${formatNumber(cachedCount)}）`
+
+  if (cachedCount === undefined && state.comments.countTrackId !== trackId) {
+    void fetchSongCommentCount(trackId)
+  }
+
+  if (state.comments.open && state.comments.trackId !== trackId) {
+    resetCommentsView(trackId)
+    renderCommentsPanel()
+    void loadSongComments()
+  }
+}
+
+async function fetchSongCommentCount(trackId) {
+  if (!appBridge || typeof appBridge.getSongComments !== 'function' || trackId <= 0) {
+    return
+  }
+
+  const token = ++state.comments.countRequestToken
+  state.comments.countTrackId = trackId
+  let result = null
+  try {
+    result = await appBridge.getSongComments(trackId, {
+      pageNo: 1,
+      pageSize: 1,
+      sortType: 99,
+    })
+  } catch (error) {
+    result = { ok: false, error: error?.message || String(error) }
+  }
+
+  if (token !== state.comments.countRequestToken) {
+    return
+  }
+  state.comments.countTrackId = 0
+  const totalCount = result?.ok ? Math.max(0, Number(result.totalCount || 0)) : 0
+  state.comments.countByTrackId.set(trackId, totalCount)
+  if (getCommentsTrackId() === trackId) {
+    refs.playerCommentsCount.textContent = formatCommentsCountBadge(totalCount)
+    refs.commentsBtn.title = `评论（${formatNumber(totalCount)}）`
+  }
+}
+
+function resetCommentsView(trackId = getCommentsTrackId(), { keepSort = false } = {}) {
+  state.comments.requestToken += 1
+  state.comments.trackId = trackId
+  state.comments.sortType = keepSort ? state.comments.sortType : 99
+  state.comments.pageNo = 1
+  state.comments.cursor = ''
+  state.comments.comments = []
+  state.comments.totalCount = Number(state.comments.countByTrackId.get(trackId) || 0)
+  state.comments.hasMore = false
+  state.comments.loading = false
+  state.comments.loadingMore = false
+  state.comments.error = ''
+  state.comments.replyingTo = null
+  state.comments.pendingLikes = new Set()
+  state.comments.repliesByCommentId = new Map()
+}
+
+async function openCommentsPanel() {
+  const track = getCurrentTrack()
+  const trackId = getCommentsTrackId(track)
+  if (!shouldShowCommentsButton() || !trackId) {
+    showToast('请先播放一首网易云歌曲', 'error')
+    return
+  }
+
+  state.comments.open = true
+  refs.commentsPanel.classList.remove('hidden')
+  refs.commentsBackdrop.classList.remove('hidden')
+  resetCommentsView(trackId)
+  renderCommentsPanel()
+  await loadSongComments()
+}
+
+function closeCommentsPanel() {
+  state.comments.open = false
+  state.comments.requestToken += 1
+  state.comments.replyingTo = null
+  refs.commentsPanel?.classList.add('hidden')
+  refs.commentsBackdrop?.classList.add('hidden')
+  scheduleDeferredPlaybackWorkFlush()
+}
+
+function renderCommentsPanel() {
+  if (!refs.commentsPanel || !state.comments.open) {
+    return
+  }
+
+  const track = getCurrentTrack()
+  const trackId = getCommentsTrackId(track)
+  refs.commentsTitle.textContent = track?.name || '评论'
+  refs.commentsTrackMeta.textContent = [
+    Array.isArray(track?.artists) ? track.artists.join(' / ') : '',
+    track?.album || '',
+  ].filter(Boolean).join(' · ')
+  const coverUrl = String(track?.albumCoverUrl || '')
+  refs.commentsTrackCover.classList.toggle('hidden', !coverUrl)
+  if (coverUrl) {
+    refs.commentsTrackCover.src = coverUrl
+    refs.commentsTrackCover.alt = `${track?.name || '歌曲'} 专辑封面`
+  } else {
+    refs.commentsTrackCover.removeAttribute('src')
+    refs.commentsTrackCover.alt = ''
+  }
+
+  refs.commentsTotal.textContent = `${formatNumber(state.comments.totalCount)} 条评论`
+  refs.commentsSort.querySelectorAll('[data-comments-sort]').forEach((button) => {
+    button.classList.toggle('is-active', Number(button.getAttribute('data-comments-sort')) === state.comments.sortType)
+    button.disabled = state.comments.loading
+  })
+
+  const initialLoading = state.comments.loading && !state.comments.comments.length
+  const empty = !state.comments.loading && !state.comments.error && !state.comments.comments.length
+  refs.commentsStatus.classList.toggle('hidden', !initialLoading && !state.comments.error && !empty)
+  refs.commentsStatus.classList.toggle('is-error', Boolean(state.comments.error))
+  refs.commentsStatus.textContent = state.comments.error
+    || (initialLoading ? '正在加载评论...' : '还没有评论，来写下第一条吧。')
+  refs.commentsList.innerHTML = renderSongComments(state.comments.comments)
+  refs.commentsLoadMoreBtn.classList.toggle('hidden', !state.comments.hasMore || initialLoading)
+  refs.commentsLoadMoreBtn.disabled = state.comments.loadingMore
+  refs.commentsLoadMoreBtn.textContent = state.comments.loadingMore ? '加载中...' : '加载更多'
+  refs.commentsBody.dataset.trackId = String(trackId)
+  renderCommentsComposer()
+}
+
+function renderCommentsComposer() {
+  if (!refs.commentsInput) {
+    return
+  }
+  const replyingTo = state.comments.replyingTo
+  const content = refs.commentsInput.value || ''
+  refs.commentsReplying.classList.toggle('hidden', !replyingTo)
+  refs.commentsReplyingLabel.textContent = replyingTo
+    ? `回复 @${replyingTo.nickname || '网易云用户'}`
+    : ''
+  refs.commentsInput.placeholder = replyingTo
+    ? `回复 @${replyingTo.nickname || '网易云用户'}...`
+    : '说点什么吧...'
+  refs.commentsInputCount.textContent = `${content.length} / 1000`
+  refs.commentsSendBtn.disabled = state.comments.sending || !content.trim()
+  refs.commentsSendBtn.textContent = state.comments.sending
+    ? '发送中...'
+    : replyingTo ? '回复' : '评论'
+}
+
+function applyLyricsWindowState(payload = {}) {
+  const enabled = Boolean(payload?.enabled)
+  state.lyrics.windowOpen = enabled
+  if (refs.lyricsBtn) {
+    refs.lyricsBtn.dataset.active = enabled ? 'true' : 'false'
+  }
+  if (enabled) {
+    state.lyrics.lastPushedTrackId = null
+    void pushLyricsForCurrentTrack()
+  }
+}
+
+async function syncLyricsWindowState() {
+  if (!appBridge || typeof appBridge.getLyricsPrefs !== 'function') return
+  try {
+    const result = await appBridge.getLyricsPrefs()
+    if (!result?.ok) return
+    const enabled = typeof result.enabled === 'boolean'
+      ? result.enabled
+      : Boolean(result.lyrics?.enabled)
+    applyLyricsWindowState({ enabled })
+  } catch (error) {
+    console.warn('sync lyrics window state failed', error)
   }
 }
 
@@ -12608,6 +13445,8 @@ function renderSettings() {
   renderVolumeAssistSettings()
   refs.lyricsButtonToggle.checked = shouldShowLyricsButton()
   syncLyricsButtonVisibility()
+  refs.commentsButtonToggle.checked = shouldShowCommentsButton()
+  syncCommentsButtonForCurrentTrack()
   renderCacheDirectorySettings()
   renderPlaylistSnapshotSettings()
   const spotifyBusy = Boolean(state.spotifyImport.busy)
@@ -13095,10 +13934,12 @@ function handleSettingsChange() {
     hotkey: getVolumeAssistHotkeyLabel(),
   })
   const nextShowLyricsButton = refs.lyricsButtonToggle.checked
+  const nextShowCommentsButton = refs.commentsButtonToggle.checked
   const recommendationsChanged = nextShowPlaylistRecommendations !== state.settings.showPlaylistRecommendations
   const audioQualityChanged = nextDefaultAudioQuality !== state.settings.defaultAudioQuality
     || nextAutoAdjustAudioQuality !== state.settings.autoAdjustAudioQuality
   const lyricsButtonChanged = nextShowLyricsButton !== shouldShowLyricsButton()
+  const commentsButtonChanged = nextShowCommentsButton !== shouldShowCommentsButton()
   const concertsEnabledChanged = nextConcertsEnabled !== Boolean(state.settings.concertsEnabled)
 
   state.settings.showPlaylistRecommendations = nextShowPlaylistRecommendations
@@ -13107,6 +13948,7 @@ function handleSettingsChange() {
   state.settings.autoAdjustAudioQuality = nextAutoAdjustAudioQuality
   state.settings.volumeAssist = nextVolumeAssist
   state.settings.showLyricsButton = nextShowLyricsButton
+  state.settings.showCommentsButton = nextShowCommentsButton
   state.settings.concertsEnabled = nextConcertsEnabled
 
   if (recommendationsChanged) {
@@ -13116,6 +13958,12 @@ function handleSettingsChange() {
   saveSettings()
   if (lyricsButtonChanged) {
     syncLyricsButtonVisibility()
+  }
+  if (commentsButtonChanged) {
+    if (!nextShowCommentsButton) {
+      closeCommentsPanel()
+    }
+    syncCommentsButtonForCurrentTrack()
   }
   renderVolumeAssistSettings()
   if (audioQualityChanged) {
@@ -13361,6 +14209,7 @@ function loadStoredSettings() {
       showLyricsButton: Object.prototype.hasOwnProperty.call(parsed, 'showLyricsButton')
         ? parsed.showLyricsButton !== false
         : true,
+      showCommentsButton: Boolean(parsed.showCommentsButton),
       artistTrackDisplayLimit: normalizeArtistTrackDisplayLimit(parsed.artistTrackDisplayLimit),
       collapsedPlaylistIds: normalizeCollapsedPlaylistIds(parsed.collapsedPlaylistIds),
       ownedPlaylistOrderIds: normalizePlaylistOrderIds(parsed.ownedPlaylistOrderIds),
@@ -13376,6 +14225,7 @@ function loadStoredSettings() {
       cacheDirectory: '',
       volumeAssist: normalizeVolumeAssistSettings(),
       showLyricsButton: true,
+      showCommentsButton: false,
       artistTrackDisplayLimit: ARTIST_TRACK_DISPLAY_LIMIT_DEFAULT,
       collapsedPlaylistIds: [],
       ownedPlaylistOrderIds: [],
@@ -13417,6 +14267,7 @@ async function hydrateStoredPreferences() {
   await refreshPlaylistSnapshotInfo()
   state.settings.volumeAssist = normalizeVolumeAssistSettings(result.preferences.volumeAssist)
   state.settings.showLyricsButton = result.preferences.showLyricsButton !== false
+  state.settings.showCommentsButton = Boolean(result.preferences.showCommentsButton)
   state.settings.artistTrackDisplayLimit = normalizeArtistTrackDisplayLimit(
     result.preferences.artistTrackDisplayLimit
   )
@@ -13452,6 +14303,7 @@ async function persistPreferences() {
       : '',
     volumeAssist: normalizeVolumeAssistSettings(state.settings.volumeAssist),
     showLyricsButton: state.settings.showLyricsButton !== false,
+    showCommentsButton: Boolean(state.settings.showCommentsButton),
     artistTrackDisplayLimit: normalizeArtistTrackDisplayLimit(state.settings.artistTrackDisplayLimit),
     collapsedPlaylistIds: normalizeCollapsedPlaylistIds(state.settings.collapsedPlaylistIds),
     ownedPlaylistOrderIds: normalizePlaylistOrderIds(state.settings.ownedPlaylistOrderIds),
@@ -13782,6 +14634,7 @@ function handleKeydown(event) {
     && !refs.app.classList.contains('hidden')
     && refs.playlistEditor.classList.contains('hidden')
     && !refs.settingsPanel.classList.contains('is-open')
+    && !state.comments.open
   ) {
     event.preventDefault()
     void openQuickAddFromClipboard()
@@ -13815,6 +14668,11 @@ function handleKeydown(event) {
 
   if (event.key === 'Escape' && isQuickAddModalOpen()) {
     closeQuickAddModal()
+    return
+  }
+
+  if (event.key === 'Escape' && state.comments.open) {
+    closeCommentsPanel()
     return
   }
 

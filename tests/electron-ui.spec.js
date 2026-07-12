@@ -8,6 +8,7 @@ const PROGRESSIVE_PAGE_URL = `file:///${rendererPath}?mock=1&progressive=1`
 const HUGE_PAGE_URL = `file:///${rendererPath}?mock=1&huge=1`
 const EXPLORE_DELAY_PAGE_URL = `file:///${rendererPath}?mock=1&exploreDelay=900`
 const PRE_INIT_EXPLORE_PAGE_URL = `file:///${rendererPath}?mock=1&initDelay=900&exploreDelay=900`
+const LYRICS_OPEN_PAGE_URL = `file:///${rendererPath}?mock=1&lyricsOpen=1`
 
 test.use({
   viewport: { width: 1440, height: 960 },
@@ -1112,7 +1113,7 @@ test('lyrics button can be hidden in settings and stays at the right end of play
   const buttonOrder = await page.locator('.player-buttons > .player-btn').evaluateAll((buttons) => {
     return buttons.map((button) => button.id)
   })
-  expect(buttonOrder).toEqual(['shuffle-btn', 'prev-btn', 'play-btn', 'next-btn', 'repeat-btn', 'lyrics-btn'])
+  expect(buttonOrder).toEqual(['comments-btn', 'shuffle-btn', 'prev-btn', 'play-btn', 'next-btn', 'repeat-btn', 'lyrics-btn'])
 
   const rightmostButtonId = await page.locator('.player-buttons > .player-btn').evaluateAll((buttons) => {
     return buttons
@@ -1133,6 +1134,50 @@ test('lyrics button can be hidden in settings and stays at the right end of play
   await expect(page.locator('#lyrics-btn')).toBeHidden()
   await page.click('#settings-btn')
   await expect(page.locator('#lyrics-button-toggle')).not.toBeChecked()
+})
+
+test('restored lyrics window state is synchronized before the first button click', async ({ page }) => {
+  await waitForWall(page, LYRICS_OPEN_PAGE_URL)
+
+  await expect(page.locator('#lyrics-btn')).toHaveAttribute('data-active', 'true')
+  await page.click('#lyrics-btn')
+  await expect(page.locator('#lyrics-btn')).toHaveAttribute('data-active', 'false')
+  await expect.poll(() => page.evaluate(() => window.__mockLyricsToggleCalls || [])).toEqual([false])
+})
+
+test('comments entry can be enabled and supports viewing, liking, replying, and posting', async ({ page }) => {
+  await waitForWall(page)
+
+  await expect(page.locator('#comments-btn')).toHaveClass(/hidden/)
+  await page.click('#settings-btn')
+  await setCheckbox(page, '#comments-button-toggle', true)
+  await closeSettingsPanel(page)
+  await expect(page.locator('#comments-btn')).not.toHaveClass(/hidden/)
+
+  await page.locator('.track-row').first().click()
+  await expect(page.locator('#player-comments-count')).toHaveText('2')
+  await page.click('#comments-btn')
+  await expect(page.locator('#comments-panel')).not.toHaveClass(/hidden/)
+  await expect(page.locator('.comment-item')).toHaveCount(2)
+  await expect(page.locator('#comments-total')).toHaveText('2 条评论')
+
+  const firstComment = page.locator('.comment-item').first()
+  await expect(firstComment).toContainText('第一次听到这里就记住了。')
+  await firstComment.locator('[data-comment-action="like"]').click()
+  await expect(firstComment.locator('[data-comment-action="like"]')).toContainText('29')
+
+  await firstComment.locator('[data-comment-action="replies"]').click()
+  await expect(firstComment.locator('.comment-reply-item')).toHaveCount(2)
+  await firstComment.locator('[data-comment-action="reply"]').first().click()
+  await page.fill('#comments-input', '这是一条测试回复')
+  await page.click('#comments-send-btn')
+  await expect(firstComment.locator('.comment-reply-item')).toHaveCount(3)
+  await expect(firstComment).toContainText('这是一条测试回复')
+
+  await page.fill('#comments-input', '这是一条新评论')
+  await page.click('#comments-send-btn')
+  await expect(page.locator('.comment-item').first()).toContainText('这是一条新评论')
+  await expect(page.locator('#player-comments-count')).toHaveText('4')
 })
 
 test('volume assist hotkey with mouse wheel adjusts app volume and persists', async ({ page }) => {

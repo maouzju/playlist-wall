@@ -604,6 +604,72 @@ function stripHtml(input) {
     .trim()
 }
 
+function normalizeSongCommentUser(user = {}) {
+  return {
+    userId: Math.trunc(Number(user?.userId || user?.id || 0)),
+    nickname: String(user?.nickname || user?.name || '').trim(),
+    avatarUrl: String(user?.avatarUrl || user?.avatar || '').trim(),
+    vipType: Math.max(0, Math.trunc(Number(user?.vipRights?.redVipAnnualCount || user?.vipType || 0))),
+  }
+}
+
+function normalizeSongCommentReference(reference = {}) {
+  return {
+    commentId: Math.trunc(Number(reference?.beRepliedCommentId || reference?.commentId || 0)),
+    content: String(reference?.content || '').trim(),
+    user: normalizeSongCommentUser(reference?.user),
+  }
+}
+
+function normalizeSongComment(comment = {}) {
+  const floor = comment?.showFloorComment && typeof comment.showFloorComment === 'object'
+    ? comment.showFloorComment
+    : {}
+  return {
+    commentId: Math.trunc(Number(comment?.commentId || comment?.id || 0)),
+    content: String(comment?.content || '').trim(),
+    time: Math.max(0, Number(comment?.time || 0)),
+    timeStr: String(comment?.timeStr || comment?.timeText || '').trim(),
+    liked: Boolean(comment?.liked),
+    likedCount: Math.max(0, Math.trunc(Number(comment?.likedCount || 0))),
+    user: normalizeSongCommentUser(comment?.user),
+    beReplied: asArray(comment?.beReplied).map(normalizeSongCommentReference),
+    replyCount: Math.max(
+      0,
+      Math.trunc(Number(floor?.replyCount || floor?.showReplyCount || comment?.replyCount || 0))
+    ),
+    ipLocation: String(comment?.ipLocation?.location || comment?.ipLocation || '').trim(),
+  }
+}
+
+function normalizeSongCommentPage(body = {}, pageSize = 20) {
+  const data = body?.data && typeof body.data === 'object' ? body.data : body
+  const comments = asArray(data?.comments || body?.comments).map(normalizeSongComment)
+  const totalCount = Math.max(
+    comments.length,
+    Math.trunc(Number(data?.totalCount ?? body?.totalCount ?? body?.total ?? comments.length) || 0)
+  )
+  const explicitHasMore = data?.hasMore ?? body?.hasMore
+  return {
+    comments,
+    totalCount,
+    hasMore: explicitHasMore === undefined
+      ? comments.length >= Math.max(1, Math.trunc(Number(pageSize || 20)))
+      : Boolean(explicitHasMore),
+    cursor: String(data?.cursor ?? body?.cursor ?? ''),
+    time: Number(data?.time ?? body?.time ?? comments.at(-1)?.time ?? -1),
+    sortType: Math.trunc(Number(data?.sortType ?? body?.sortType ?? 99) || 99),
+  }
+}
+
+function normalizeSongCommentId(value, errorMessage) {
+  const id = Math.trunc(Number(value || 0))
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    throw new Error(errorMessage)
+  }
+  return id
+}
+
 function normalizeConcertLookupText(input) {
   return normalizeArtistLookupText(stripHtml(input))
 }
@@ -2997,6 +3063,112 @@ class NeteaseService {
     return addTicketSourcesToConcertEvents(mergeConcertEventLists(withTicketSources, externalEvents))
   }
 
+  async getSongComments(songId, options = {}) {
+    const id = normalizeSongCommentId(songId, '\u6b4c\u66f2\u4e0d\u5b58\u5728')
+    const pageSize = Math.max(1, Math.min(50, Math.trunc(Number(options?.pageSize || 20)) || 20))
+    const pageNo = Math.max(1, Math.trunc(Number(options?.pageNo || 1)) || 1)
+    const requestedSortType = Math.trunc(Number(options?.sortType || 99))
+    const sortType = [2, 3, 99].includes(requestedSortType) ? requestedSortType : 99
+    const response = await callApi('comment_new', {
+      cookie: this.cookie,
+      type: 0,
+      id,
+      pageNo,
+      pageSize,
+      sortType,
+      cursor: String(options?.cursor || ''),
+      timestamp: Date.now(),
+    }, {
+      fallbackMessage: '\u83b7\u53d6\u8bc4\u8bba\u5931\u8d25',
+      codeMessages: {
+        301: '\u67e5\u770b\u8bc4\u8bba\u9700\u8981\u6709\u6548\u7684\u7f51\u6613\u4e91\u767b\u5f55\u6001\u3002',
+      },
+      maxAttempts: 2,
+      timeoutMs: 10000,
+      retryDelayMs: 600,
+    })
+    ensureApiSuccess(response.body, '\u83b7\u53d6\u8bc4\u8bba\u5931\u8d25')
+    return normalizeSongCommentPage(response.body, pageSize)
+  }
+
+  async getSongCommentReplies(songId, parentCommentId, options = {}) {
+    const id = normalizeSongCommentId(songId, '\u6b4c\u66f2\u4e0d\u5b58\u5728')
+    const commentId = normalizeSongCommentId(parentCommentId, '\u8bc4\u8bba\u4e0d\u5b58\u5728')
+    const limit = Math.max(1, Math.min(50, Math.trunc(Number(options?.limit || 20)) || 20))
+    const time = Number.isFinite(Number(options?.time)) ? Number(options.time) : -1
+    const response = await callApi('comment_floor', {
+      cookie: this.cookie,
+      type: 0,
+      id,
+      parentCommentId: commentId,
+      time,
+      limit,
+      timestamp: Date.now(),
+    }, {
+      fallbackMessage: '\u83b7\u53d6\u56de\u590d\u5931\u8d25',
+      maxAttempts: 2,
+      timeoutMs: 10000,
+      retryDelayMs: 600,
+    })
+    ensureApiSuccess(response.body, '\u83b7\u53d6\u56de\u590d\u5931\u8d25')
+    return normalizeSongCommentPage(response.body, limit)
+  }
+
+  async setSongCommentLiked(songId, commentId, liked) {
+    const id = normalizeSongCommentId(songId, '\u6b4c\u66f2\u4e0d\u5b58\u5728')
+    const cid = normalizeSongCommentId(commentId, '\u8bc4\u8bba\u4e0d\u5b58\u5728')
+    const response = await callApi('comment_like', {
+      cookie: this.cookie,
+      type: 0,
+      id,
+      cid,
+      t: liked ? 1 : 0,
+      timestamp: Date.now(),
+    }, {
+      fallbackMessage: liked ? '\u8bc4\u8bba\u70b9\u8d5e\u5931\u8d25' : '\u53d6\u6d88\u8bc4\u8bba\u70b9\u8d5e\u5931\u8d25',
+      codeMessages: {
+        301: '\u70b9\u8d5e\u8bc4\u8bba\u9700\u8981\u6709\u6548\u7684\u7f51\u6613\u4e91\u767b\u5f55\u6001\u3002',
+      },
+      maxAttempts: 1,
+      timeoutMs: 10000,
+    })
+    ensureApiSuccess(response.body, '\u8bc4\u8bba\u70b9\u8d5e\u5931\u8d25')
+    return true
+  }
+
+  async sendSongComment(songId, content, options = {}) {
+    const id = normalizeSongCommentId(songId, '\u6b4c\u66f2\u4e0d\u5b58\u5728')
+    const normalizedContent = String(content || '').trim()
+    if (!normalizedContent) {
+      throw new Error('\u8bf7\u5148\u8f93\u5165\u8bc4\u8bba\u5185\u5bb9')
+    }
+    if (normalizedContent.length > 1000) {
+      throw new Error('\u8bc4\u8bba\u5185\u5bb9\u8fc7\u957f')
+    }
+
+    const replyToCommentId = Math.trunc(Number(options?.replyToCommentId || 0))
+    const response = await callApi('comment', {
+      cookie: this.cookie,
+      type: 0,
+      id,
+      t: replyToCommentId > 0 ? 2 : 1,
+      commentId: replyToCommentId > 0 ? replyToCommentId : undefined,
+      content: normalizedContent,
+      timestamp: Date.now(),
+    }, {
+      fallbackMessage: replyToCommentId > 0 ? '\u56de\u590d\u8bc4\u8bba\u5931\u8d25' : '\u53d1\u5e03\u8bc4\u8bba\u5931\u8d25',
+      codeMessages: {
+        301: '\u53d1\u5e03\u8bc4\u8bba\u9700\u8981\u6709\u6548\u7684\u7f51\u6613\u4e91\u767b\u5f55\u6001\u3002',
+        405: '\u64cd\u4f5c\u8fc7\u4e8e\u9891\u7e41\uff0c\u8bf7\u7a0d\u540e\u518d\u8bd5\u3002',
+      },
+      maxAttempts: 1,
+      timeoutMs: 10000,
+    })
+    ensureApiSuccess(response.body, '\u53d1\u5e03\u8bc4\u8bba\u5931\u8d25')
+    const comment = response.body?.comment || response.body?.data?.comment || null
+    return comment ? normalizeSongComment(comment) : null
+  }
+
   async logout() {
     if (!this.cookie) {
       return
@@ -3055,6 +3227,8 @@ module.exports = {
     mergeConcertEventLists,
     filterConcertEventsByArtists,
     normalizeConcertFilterArtistEntries,
+    normalizeSongComment,
+    normalizeSongCommentPage,
     withTimeout,
   },
 }

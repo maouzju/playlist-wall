@@ -112,6 +112,11 @@ test('concertsEnabled defaults to disabled and can be persisted', () => {
   assert.equal(normalizePreferences({ concertsEnabled: true }).concertsEnabled, true)
 })
 
+test('showCommentsButton defaults to disabled and can be persisted', () => {
+  assert.equal(normalizePreferences().showCommentsButton, false)
+  assert.equal(normalizePreferences({ showCommentsButton: true }).showCommentsButton, true)
+})
+
 
 test('normalizePreferences trims and persists custom cache directory', () => {
   const preferences = normalizePreferences({ cacheDirectory: '  D:\Music Cache  ' })

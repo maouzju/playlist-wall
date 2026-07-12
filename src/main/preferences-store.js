@@ -296,6 +296,7 @@ function normalizePreferences(input = {}) {
     theme: input?.theme === 'dark' ? 'dark' : 'light',
     showPlaylistRecommendations: Boolean(input?.showPlaylistRecommendations),
     concertsEnabled: Boolean(input?.concertsEnabled),
+    showCommentsButton: Boolean(input?.showCommentsButton),
     showLyricsButton: hasShowLyricsButton ? input.showLyricsButton !== false : true,
     likedPlaylistDisplayMode: normalizeLikedPlaylistDisplayMode(input?.likedPlaylistDisplayMode),
     defaultAudioQuality: normalizeAudioQualityPreference(input?.defaultAudioQuality),

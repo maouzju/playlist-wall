@@ -105,6 +105,103 @@ test('getSongUrl falls back through the configured quality ladder until a playab
   }
 })
 
+test('song comments are normalized and support replies, likes, and publishing', async () => {
+  const originals = {
+    comment_new: api.comment_new,
+    comment_floor: api.comment_floor,
+    comment_like: api.comment_like,
+    comment: api.comment,
+  }
+  const calls = []
+
+  api.comment_new = async (params) => {
+    calls.push(['list', { ...params }])
+    return {
+      body: {
+        code: 200,
+        data: {
+          totalCount: 23,
+          hasMore: true,
+          cursor: 'next-cursor',
+          comments: [{
+            commentId: 11,
+            content: '主评论',
+            time: 1710000000000,
+            timeStr: '昨天',
+            liked: true,
+            likedCount: 8,
+            user: { userId: 7, nickname: '测试用户', avatarUrl: 'https://example.com/avatar.png' },
+            showFloorComment: { replyCount: 2 },
+            ipLocation: { location: '上海' },
+          }],
+        },
+      },
+    }
+  }
+  api.comment_floor = async (params) => {
+    calls.push(['floor', { ...params }])
+    return {
+      body: {
+        code: 200,
+        data: {
+          totalCount: 1,
+          hasMore: false,
+          time: 1700000000000,
+          comments: [{
+            commentId: 12,
+            content: '一条回复',
+            user: { userId: 8, nickname: '回复用户' },
+          }],
+        },
+      },
+    }
+  }
+  api.comment_like = async (params) => {
+    calls.push(['like', { ...params }])
+    return { body: { code: 200 } }
+  }
+  api.comment = async (params) => {
+    calls.push(['send', { ...params }])
+    return {
+      body: {
+        code: 200,
+        comment: {
+          commentId: 13,
+          content: params.content,
+          user: { userId: 1, nickname: '我' },
+        },
+      },
+    }
+  }
+
+  try {
+    const service = new NeteaseService('mock-cookie')
+    const page = await service.getSongComments(123, { pageNo: 2, pageSize: 10, sortType: 3, cursor: 'cursor-1' })
+    const replies = await service.getSongCommentReplies(123, 11, { limit: 10 })
+    await service.setSongCommentLiked(123, 11, true)
+    const comment = await service.sendSongComment(123, '你好', { replyToCommentId: 11 })
+
+    assert.equal(page.totalCount, 23)
+    assert.equal(page.comments[0].commentId, 11)
+    assert.equal(page.comments[0].user.nickname, '测试用户')
+    assert.equal(page.comments[0].replyCount, 2)
+    assert.equal(page.comments[0].ipLocation, '上海')
+    assert.equal(replies.comments[0].content, '一条回复')
+    assert.equal(comment.content, '你好')
+    assert.equal(calls[0][1].type, 0)
+    assert.equal(calls[0][1].sortType, 3)
+    assert.equal(calls[1][1].parentCommentId, 11)
+    assert.equal(calls[2][1].t, 1)
+    assert.equal(calls[3][1].t, 2)
+    assert.equal(calls[3][1].commentId, 11)
+  } finally {
+    api.comment_new = originals.comment_new
+    api.comment_floor = originals.comment_floor
+    api.comment_like = originals.comment_like
+    api.comment = originals.comment
+  }
+})
+
 test('callApi does not retry 405 rate-limit responses', async () => {
   const apiName = '__codex_405_no_retry__'
   let attempts = 0

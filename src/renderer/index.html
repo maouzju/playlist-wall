@@ -235,6 +235,14 @@
 
       <div class="player-center">
         <div class="player-buttons">
+          <button class="player-btn player-btn--icon player-btn--comments hidden" id="comments-btn" type="button" aria-label="评论" title="评论" aria-hidden="true">
+            <svg class="icon-stroke player-btn__icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M5 5.5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8l-5 3v-3H5a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2Z"></path>
+              <path d="M7.5 9.5h9"></path>
+              <path d="M7.5 13h6"></path>
+            </svg>
+            <span class="player-comments-count" id="player-comments-count">0</span>
+          </button>
           <button class="player-btn player-btn--icon" id="shuffle-btn" type="button" aria-label="随机 关" title="随机 关" data-active="false">
             <svg class="icon-stroke player-btn__icon" viewBox="0 0 24 24" aria-hidden="true">
               <path d="M4 7h3c1.15 0 2.24.53 2.95 1.43L14 13.5"></path>
@@ -353,6 +361,16 @@
         </div>
         <div class="settings-toggle">
           <input id="lyrics-button-toggle" type="checkbox" class="settings-toggle-input" checked>
+          <div class="settings-toggle-track"><div class="settings-toggle-thumb"></div></div>
+        </div>
+      </label>
+      <label class="settings-row" for="comments-button-toggle">
+        <div class="settings-copy">
+          <div class="settings-label">显示评论入口</div>
+          <div class="settings-hint">打开后，底部播放按钮最左侧会显示当前歌曲的网易云评论数和评论入口。</div>
+        </div>
+        <div class="settings-toggle">
+          <input id="comments-button-toggle" type="checkbox" class="settings-toggle-input">
           <div class="settings-toggle-track"><div class="settings-toggle-thumb"></div></div>
         </div>
       </label>
@@ -572,6 +590,48 @@
         </div>
       </div>
     </div>
+  </aside>
+
+  <div id="comments-backdrop" class="hidden"></div>
+  <aside id="comments-panel" class="hidden" role="dialog" aria-modal="true" aria-labelledby="comments-title">
+    <div class="comments-header">
+      <div class="comments-track">
+        <img class="comments-track-cover hidden" id="comments-track-cover" alt="">
+        <div class="comments-track-copy">
+          <div class="comments-kicker">歌曲评论</div>
+          <h2 class="comments-title" id="comments-title">评论</h2>
+          <div class="comments-track-meta" id="comments-track-meta"></div>
+        </div>
+      </div>
+      <button class="comments-close-btn" id="comments-close-btn" type="button" aria-label="关闭评论" title="关闭评论">
+        <svg class="icon-stroke" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M6 6l12 12"></path>
+          <path d="M18 6 6 18"></path>
+        </svg>
+      </button>
+    </div>
+    <div class="comments-sort" id="comments-sort" aria-label="评论排序">
+      <button class="comments-sort-btn is-active" type="button" data-comments-sort="99">推荐</button>
+      <button class="comments-sort-btn" type="button" data-comments-sort="2">最热</button>
+      <button class="comments-sort-btn" type="button" data-comments-sort="3">最新</button>
+      <span class="comments-total" id="comments-total">0 条评论</span>
+    </div>
+    <div class="comments-body" id="comments-body">
+      <div class="comments-status" id="comments-status">正在加载评论...</div>
+      <div class="comments-list" id="comments-list"></div>
+      <button class="comments-load-more hidden" id="comments-load-more-btn" type="button">加载更多</button>
+    </div>
+    <form class="comments-composer" id="comments-composer">
+      <div class="comments-replying hidden" id="comments-replying">
+        <span id="comments-replying-label"></span>
+        <button id="comments-replying-cancel" type="button">取消回复</button>
+      </div>
+      <textarea id="comments-input" maxlength="1000" rows="3" placeholder="说点什么吧..." aria-label="评论内容"></textarea>
+      <div class="comments-composer-actions">
+        <span class="comments-input-count" id="comments-input-count">0 / 1000</span>
+        <button class="comments-send-btn" id="comments-send-btn" type="submit">评论</button>
+      </div>
+    </form>
   </aside>
 
   <div id="playlist-editor-backdrop" class="hidden"></div>

@@ -2646,6 +2646,44 @@ function registerIpc() {
     }
   })
 
+  ipcMain.handle('getSongComments', async (_event, songId, options = {}) => {
+    try {
+      const service = ensureServiceReady()
+      return { ok: true, ...await service.getSongComments(songId, options) }
+    } catch (error) {
+      return { ok: false, error: error.message || String(error), comments: [], totalCount: 0, hasMore: false }
+    }
+  })
+
+  ipcMain.handle('getSongCommentReplies', async (_event, songId, commentId, options = {}) => {
+    try {
+      const service = ensureServiceReady()
+      return { ok: true, ...await service.getSongCommentReplies(songId, commentId, options) }
+    } catch (error) {
+      return { ok: false, error: error.message || String(error), comments: [], totalCount: 0, hasMore: false }
+    }
+  })
+
+  ipcMain.handle('likeSongComment', async (_event, songId, commentId, liked) => {
+    try {
+      const service = ensureServiceReady()
+      await service.setSongCommentLiked(songId, commentId, liked)
+      return { ok: true, liked: Boolean(liked) }
+    } catch (error) {
+      return { ok: false, error: error.message || String(error) }
+    }
+  })
+
+  ipcMain.handle('sendSongComment', async (_event, songId, content, options = {}) => {
+    try {
+      const service = ensureServiceReady()
+      const comment = await service.sendSongComment(songId, content, options)
+      return { ok: true, comment }
+    } catch (error) {
+      return { ok: false, error: error.message || String(error) }
+    }
+  })
+
   ipcMain.handle('getLyrics', async (_event, songId) => {
     try {
       const service = ensureServiceReady()
@@ -2701,9 +2739,19 @@ function registerIpc() {
   ipcMain.handle('getLyricsPrefs', async () => {
     try {
       const prefs = readPreferences()
-      return { ok: true, lyrics: prefs.lyrics, locked: lyricsLocked }
+      return {
+        ok: true,
+        lyrics: prefs.lyrics,
+        locked: lyricsLocked,
+        enabled: Boolean(lyricsWindow && !lyricsWindow.isDestroyed()),
+      }
     } catch (error) {
-      return { ok: false, error: error.message || String(error), locked: lyricsLocked }
+      return {
+        ok: false,
+        error: error.message || String(error),
+        locked: lyricsLocked,
+        enabled: Boolean(lyricsWindow && !lyricsWindow.isDestroyed()),
+      }
     }
   })
 
