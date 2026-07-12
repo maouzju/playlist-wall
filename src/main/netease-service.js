@@ -467,6 +467,7 @@ function normalizePlaylistSummary(playlist, overrides = {}) {
     description: overrides.description !== undefined
       ? String(overrides.description || '')
       : String(playlist?.description || playlist?.desc || ''),
+    privacy: Number(overrides.privacy !== undefined ? overrides.privacy : playlist?.privacy || 0) === 10 ? 10 : 0,
     playCount: Number(overrides.playCount || playlist?.playCount || 0),
     copywriter: overrides.copywriter || playlist?.copywriter || '',
     exploreSourceLabel: overrides.exploreSourceLabel || playlist?.exploreSourceLabel || '',

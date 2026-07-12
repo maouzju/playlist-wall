@@ -2922,6 +2922,19 @@ test('settings show configurable cache directory outside updater-covered app fol
   await expect(page.locator('#settings-cache-directory-status')).toContainText('default')
 })
 
+test('settings expose automatic playlist snapshots and additive restore', async ({ page }) => {
+  await waitForWall(page)
+
+  await page.click('#settings-btn')
+  await expect(page.locator('#settings-playlist-snapshot-directory-value')).toContainText('playlist-snapshots')
+  await expect(page.locator('#settings-playlist-snapshot-status')).toContainText('1 个快照')
+  await expect(page.locator('#settings-playlist-snapshot-restore-btn')).toBeEnabled()
+
+  await page.click('#settings-playlist-snapshot-restore-btn')
+  await expect(page.locator('#settings-playlist-snapshot-status')).toContainText('歌单快照恢复完成')
+  await expect(page.locator('#settings-playlist-snapshot-status')).toContainText('补回 12 首歌')
+})
+
 test('AI CLI detection button shows progress, restores label, and resets stale status', async ({ page }) => {
   await waitForWall(page, AUTH_PAGE_URL)
   await page.click('#settings-btn')
@@ -3042,6 +3055,60 @@ test('AI generated playlist is pinned to front and flashes after refresh', async
   await expect(firstCard).toHaveAttribute('data-playlist-id', '909')
   await expect(page.locator('.playlist-card[data-playlist-id="909"]')).toHaveClass(/is-playlist-focus-flash/)
   await expect.poll(async () => page.evaluate(() => window.__mockRefreshLibraryReasons)).toContain('ai-generated')
+})
+
+test('AI refresh keeps already loaded playlists visible while server hydration continues', async ({ page }) => {
+  await waitForWall(page, AUTH_PAGE_URL)
+  await openAiChatPanel(page)
+
+  const loadedPlaylist = page.locator('.playlist-card[data-playlist-id="101"]')
+  const loadedRowCount = await loadedPlaylist.locator('.track-row').count()
+  expect(loadedRowCount).toBeGreaterThan(0)
+
+  await page.evaluate(() => {
+    window.__mockRefreshLibraryResult = {
+      ok: true,
+      playlists: [
+        {
+          id: 101,
+          sourcePlaylistId: 101,
+          name: '我喜欢的音乐',
+          trackCount: 64,
+          creatorId: 1,
+          subscribed: false,
+          tracks: [],
+          hydrated: false,
+          hydrating: true,
+        },
+        {
+          id: 909,
+          sourcePlaylistId: 909,
+          name: 'AI Generated Mix',
+          trackCount: 2,
+          creatorId: 1,
+          subscribed: false,
+          tracks: [
+            { id: 909001, name: 'AI Song 1', artists: ['AI Artist'], album: 'AI Album', position: 1 },
+            { id: 909002, name: 'AI Song 2', artists: ['AI Artist'], album: 'AI Album', position: 2 },
+          ],
+          hydrated: true,
+          hydrating: false,
+        },
+      ],
+    }
+  })
+
+  await page.fill('#ai-chat-input', 'generate ai playlist without blanking loaded cards')
+  await page.keyboard.press('Enter')
+  await page.evaluate(() => window.__emitAiChatEvent({
+    type: 'done',
+    text: 'done',
+    playlist: { id: 909, name: 'AI Generated Mix', trackCount: 2 },
+  }))
+
+  await expect(page.locator('.playlist-card[data-playlist-id="909"]')).toBeVisible()
+  await expect(loadedPlaylist.locator('.playlist-placeholder')).toHaveCount(0)
+  await expect(loadedPlaylist.locator('.track-row')).toHaveCount(loadedRowCount)
 })
 
 test('track context menu can send a song to AI for similar recommendations', async ({ page }) => {

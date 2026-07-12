@@ -265,6 +265,13 @@ const TEXT = {
 TEXT.spotifyImportLoginWindowOpened = '已打开 Spotify 登录窗口，请在窗口里完成登录'
 TEXT.spotifyImportPlaintextWarning = '当前系统不支持安全存储，Spotify 登录凭据会以明文保存在 userData/spotify-session.json 。'
 
+TEXT.playlistSnapshotInfoFailed = '\u8bfb\u53d6\u6b4c\u5355\u5feb\u7167\u4fe1\u606f\u5931\u8d25'
+TEXT.playlistSnapshotOpenFailed = '\u6253\u5f00\u6b4c\u5355\u5feb\u7167\u76ee\u5f55\u5931\u8d25'
+TEXT.playlistSnapshotRestoreFailed = '\u6062\u590d\u6b4c\u5355\u5feb\u7167\u5931\u8d25'
+TEXT.playlistSnapshotRestoreBusy = '\u6b63\u5728\u6062\u590d\uff0c\u8bf7\u4e0d\u8981\u5173\u95ed\u8f6f\u4ef6...'
+TEXT.playlistSnapshotRestoreDone = '\u6b4c\u5355\u5feb\u7167\u6062\u590d\u5b8c\u6210'
+TEXT.playlistSnapshotRestorePartial = '\u5feb\u7167\u5df2\u90e8\u5206\u6062\u590d'
+
 const state = {
   account: null,
   playlists: [],
@@ -325,6 +332,9 @@ const state = {
   isResolving: false,
   isPreview: false,
   shuffle: false,
+  shuffleOrder: [],
+  shufflePos: -1,
+  shuffleOrderQueue: null,
   repeat: 'all',
   playToken: 0,
   playRecord: null,
@@ -374,6 +384,16 @@ const state = {
     usesDefault: true,
     busy: false,
     error: '',
+  },
+  playlistSnapshot: {
+    directory: '',
+    count: 0,
+    latestFilePath: '',
+    latestFileName: '',
+    latestModifiedAt: '',
+    busy: false,
+    error: '',
+    status: '',
   },
   appUpdate: {
     busy: false,
@@ -909,6 +929,25 @@ function createMockBridge() {
         usesDefault: true,
       }
     },
+    getPlaylistSnapshotInfo: async () => ({
+      ok: true,
+      directory: `${storedPreferences.cacheDirectory || 'C:\\Playlist Wall Cache'}\\playlist-snapshots`,
+      count: 1,
+      latestFilePath: 'C:\\Playlist Wall Cache\\playlist-snapshots\\netease-1-mock.json',
+      latestFileName: 'netease-1-mock.json',
+      latestModifiedAt: new Date().toISOString(),
+    }),
+    openPlaylistSnapshotDirectory: async () => ({ ok: true }),
+    restorePlaylistSnapshot: async () => ({
+      ok: true,
+      partial: false,
+      summary: {
+        createdPlaylistCount: 1,
+        subscribedPlaylistCount: 1,
+        restoredTrackCount: 12,
+        failureCount: 0,
+      },
+    }),
     getPreferences: async () => ({
       ok: true,
       cacheDirectoryInfo: {
@@ -2356,6 +2395,10 @@ function cacheRefs() {
   refs.settingsCacheDirectoryStatus = document.getElementById('settings-cache-directory-status')
   refs.settingsCacheDirectoryChooseBtn = document.getElementById('settings-cache-directory-choose-btn')
   refs.settingsCacheDirectoryResetBtn = document.getElementById('settings-cache-directory-reset-btn')
+  refs.settingsPlaylistSnapshotDirectoryValue = document.getElementById('settings-playlist-snapshot-directory-value')
+  refs.settingsPlaylistSnapshotStatus = document.getElementById('settings-playlist-snapshot-status')
+  refs.settingsPlaylistSnapshotOpenBtn = document.getElementById('settings-playlist-snapshot-open-btn')
+  refs.settingsPlaylistSnapshotRestoreBtn = document.getElementById('settings-playlist-snapshot-restore-btn')
   refs.settingsUpdateHint = document.getElementById('settings-update-hint')
   refs.settingsUpdateStatus = document.getElementById('settings-update-status')
   refs.settingsUpdateCheckBtn = document.getElementById('settings-update-check-btn')
@@ -2506,6 +2549,12 @@ function bindEvents() {
   refs.settingsCacheDirectoryResetBtn.addEventListener('click', () => {
     void resetCacheDirectory()
   })
+  refs.settingsPlaylistSnapshotOpenBtn.addEventListener('click', () => {
+    void openPlaylistSnapshotDirectory()
+  })
+  refs.settingsPlaylistSnapshotRestoreBtn.addEventListener('click', () => {
+    void restorePlaylistSnapshotFromFile()
+  })
   refs.settingsUpdateCheckBtn.addEventListener('click', () => {
     void refreshAppUpdateStatus({ force: true })
   })
@@ -2583,6 +2632,9 @@ function bindEvents() {
   refs.nextBtn.addEventListener('click', () => nextTrack({ fromEnded: false }))
   refs.shuffleBtn.addEventListener('click', () => {
     state.shuffle = !state.shuffle
+    if (state.shuffle) {
+      regenerateShuffleOrder()
+    }
     renderPlayer()
   })
   refs.repeatBtn.addEventListener('click', cycleRepeatMode)
@@ -11623,6 +11675,9 @@ function replaceQueueTrackAt(index, track) {
   }
 
   state.queue = state.queue.map((item, itemIndex) => itemIndex === index ? track : item)
+  if (state.shuffleOrderQueue) {
+    state.shuffleOrderQueue = state.queue
+  }
 }
 
 async function playSpotifyPlaylist(playlist, trackId) {
@@ -11929,6 +11984,9 @@ async function refreshCurrentTrackAudioQuality(reason = AUDIO_QUALITY_REFRESH_RE
 async function playQueueIndex(index) {
   if (!state.queue.length || index < 0 || index >= state.queue.length) return
   state.queueIndex = index
+  if (state.shuffle) {
+    syncShufflePosition(index)
+  }
   let track = state.queue[index]
   if (getTrackSourcePlatform(track) === 'spotify') {
     showToast(TEXT.spotifyPlaybackResolving)
@@ -12141,7 +12199,13 @@ function previousTrack() {
   }
   if (!state.queue.length) return
   if (state.shuffle && state.queue.length > 1) {
-    playQueueIndex(randomQueueIndex())
+    ensureShuffleOrder()
+    const pos = state.shufflePos > 0
+      ? state.shufflePos - 1
+      : state.repeat === 'all'
+        ? state.shuffleOrder.length - 1
+        : Math.max(state.shufflePos, 0)
+    playQueueIndex(state.shuffleOrder[pos])
     return
   }
 
@@ -12157,7 +12221,22 @@ function previousTrack() {
 function nextTrack({ fromEnded }) {
   if (!state.queue.length) return
   if (state.shuffle && state.queue.length > 1) {
-    playQueueIndex(randomQueueIndex())
+    ensureShuffleOrder()
+    let pos = state.shufflePos + 1
+    if (pos >= state.shuffleOrder.length) {
+      if (state.repeat === 'all') {
+        regenerateShuffleOrder({ avoidCurrentFirst: true })
+        pos = 0
+      } else if (fromEnded) {
+        refs.audio.pause()
+        state.isPlaying = false
+        renderPlayer()
+        return
+      } else {
+        return
+      }
+    }
+    playQueueIndex(state.shuffleOrder[pos])
     return
   }
 
@@ -12178,13 +12257,49 @@ function nextTrack({ fromEnded }) {
   playQueueIndex(target)
 }
 
-function randomQueueIndex() {
-  if (state.queue.length <= 1) return state.queueIndex
-  let next = state.queueIndex
-  while (next === state.queueIndex) {
-    next = Math.floor(Math.random() * state.queue.length)
+function buildShuffleOrder() {
+  const order = state.queue.map((_, index) => index)
+  for (let i = order.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1))
+    ;[order[i], order[j]] = [order[j], order[i]]
   }
-  return next
+  return order
+}
+
+function regenerateShuffleOrder({ avoidCurrentFirst = false } = {}) {
+  state.shuffleOrderQueue = state.queue
+  state.shuffleOrder = buildShuffleOrder()
+  state.shufflePos = -1
+  if (!state.shuffleOrder.length) return
+
+  if (avoidCurrentFirst) {
+    if (state.shuffleOrder.length > 1 && state.shuffleOrder[0] === state.queueIndex) {
+      const swap = 1 + Math.floor(Math.random() * (state.shuffleOrder.length - 1))
+      ;[state.shuffleOrder[0], state.shuffleOrder[swap]] = [state.shuffleOrder[swap], state.shuffleOrder[0]]
+    }
+    return
+  }
+
+  const currentPos = state.shuffleOrder.indexOf(state.queueIndex)
+  if (currentPos > 0) {
+    state.shuffleOrder.splice(currentPos, 1)
+    state.shuffleOrder.unshift(state.queueIndex)
+  }
+  if (currentPos !== -1) {
+    state.shufflePos = 0
+  }
+}
+
+function ensureShuffleOrder() {
+  if (state.shuffleOrderQueue === state.queue && state.shuffleOrder.length === state.queue.length) {
+    return
+  }
+  regenerateShuffleOrder()
+}
+
+function syncShufflePosition(index) {
+  ensureShuffleOrder()
+  state.shufflePos = state.shuffleOrder.indexOf(index)
 }
 
 function cycleRepeatMode() {
@@ -12341,6 +12456,133 @@ function renderCacheDirectorySettings() {
   }
 }
 
+function renderPlaylistSnapshotSettings() {
+  if (!refs.settingsPlaylistSnapshotDirectoryValue || !refs.settingsPlaylistSnapshotStatus) {
+    return
+  }
+
+  const snapshot = state.playlistSnapshot || {}
+  refs.settingsPlaylistSnapshotDirectoryValue.textContent = snapshot.directory || '\u5c1a\u672a\u786e\u5b9a\u5feb\u7167\u76ee\u5f55'
+
+  if (snapshot.busy) {
+    refs.settingsPlaylistSnapshotStatus.textContent = snapshot.status || TEXT.playlistSnapshotRestoreBusy
+  } else if (snapshot.error) {
+    refs.settingsPlaylistSnapshotStatus.textContent = snapshot.error
+  } else if (snapshot.status) {
+    refs.settingsPlaylistSnapshotStatus.textContent = snapshot.status
+  } else if (snapshot.count > 0) {
+    const latestTime = snapshot.latestModifiedAt
+      ? new Date(snapshot.latestModifiedAt).toLocaleString('zh-CN')
+      : '\u65f6\u95f4\u672a\u77e5'
+    refs.settingsPlaylistSnapshotStatus.textContent = `\u5df2\u4fdd\u5b58 ${snapshot.count} \u4e2a\u5feb\u7167\uff0c\u6700\u65b0\uff1a${latestTime}`
+  } else {
+    refs.settingsPlaylistSnapshotStatus.textContent = '\u5c1a\u65e0\u672c\u5730\u5feb\u7167\uff0c\u4e0b\u6b21\u767b\u5f55\u5b8c\u6210\u540e\u4f1a\u81ea\u52a8\u751f\u6210'
+  }
+
+  refs.settingsPlaylistSnapshotStatus.classList.toggle('is-error', Boolean(snapshot.error))
+  refs.settingsPlaylistSnapshotStatus.classList.toggle('is-highlight', !snapshot.error && snapshot.count > 0)
+  refs.settingsPlaylistSnapshotOpenBtn.disabled = Boolean(snapshot.busy)
+  refs.settingsPlaylistSnapshotRestoreBtn.disabled = Boolean(snapshot.busy || !canUseNeteaseFeatures())
+  refs.settingsPlaylistSnapshotRestoreBtn.textContent = snapshot.busy
+    ? '\u6b63\u5728\u6062\u590d...'
+    : '\u8bfb\u53d6\u5feb\u7167\u5e76\u6062\u590d'
+}
+
+function applyPlaylistSnapshotInfo(info = {}) {
+  state.playlistSnapshot.directory = String(info.directory || '').trim()
+  state.playlistSnapshot.count = Math.max(0, Number(info.count || 0))
+  state.playlistSnapshot.latestFilePath = String(info.latestFilePath || '').trim()
+  state.playlistSnapshot.latestFileName = String(info.latestFileName || '').trim()
+  state.playlistSnapshot.latestModifiedAt = String(info.latestModifiedAt || '').trim()
+  state.playlistSnapshot.error = ''
+}
+
+async function refreshPlaylistSnapshotInfo() {
+  if (!appBridge || typeof appBridge.getPlaylistSnapshotInfo !== 'function') {
+    renderPlaylistSnapshotSettings()
+    return false
+  }
+
+  const result = await appBridge.getPlaylistSnapshotInfo()
+  if (result?.ok) {
+    applyPlaylistSnapshotInfo(result)
+  } else {
+    state.playlistSnapshot.error = result?.error || TEXT.playlistSnapshotInfoFailed
+  }
+  renderPlaylistSnapshotSettings()
+  return Boolean(result?.ok)
+}
+
+async function openPlaylistSnapshotDirectory() {
+  if (!appBridge || typeof appBridge.openPlaylistSnapshotDirectory !== 'function') {
+    showToast(TEXT.playlistSnapshotOpenFailed, 'error')
+    return
+  }
+
+  const result = await appBridge.openPlaylistSnapshotDirectory()
+  if (!result?.ok) {
+    state.playlistSnapshot.error = result?.error || TEXT.playlistSnapshotOpenFailed
+    renderPlaylistSnapshotSettings()
+    showToast(state.playlistSnapshot.error, 'error')
+    return
+  }
+
+  if (result.directory) {
+    applyPlaylistSnapshotInfo(result)
+  }
+  renderPlaylistSnapshotSettings()
+}
+
+async function restorePlaylistSnapshotFromFile() {
+  if (
+    state.playlistSnapshot.busy
+    || !appBridge
+    || typeof appBridge.restorePlaylistSnapshot !== 'function'
+  ) {
+    return
+  }
+
+  state.playlistSnapshot.busy = true
+  state.playlistSnapshot.error = ''
+  state.playlistSnapshot.status = TEXT.playlistSnapshotRestoreBusy
+  renderPlaylistSnapshotSettings()
+
+  let result = null
+  try {
+    result = await appBridge.restorePlaylistSnapshot()
+  } catch (error) {
+    result = { ok: false, error: error?.message || String(error) }
+  }
+
+  state.playlistSnapshot.busy = false
+  if (result?.canceled) {
+    state.playlistSnapshot.status = ''
+    renderPlaylistSnapshotSettings()
+    return
+  }
+  if (!result?.ok) {
+    state.playlistSnapshot.error = result?.error || TEXT.playlistSnapshotRestoreFailed
+    state.playlistSnapshot.status = ''
+    renderPlaylistSnapshotSettings()
+    showToast(state.playlistSnapshot.error, 'error')
+    return
+  }
+
+  const summary = result.summary || {}
+  const detail = [
+    summary.createdPlaylistCount ? `\u91cd\u5efa ${summary.createdPlaylistCount} \u5f20\u6b4c\u5355` : '',
+    summary.subscribedPlaylistCount ? `\u91cd\u65b0\u6536\u85cf ${summary.subscribedPlaylistCount} \u5f20` : '',
+    summary.restoredTrackCount ? `\u8865\u56de ${summary.restoredTrackCount} \u9996\u6b4c` : '',
+    summary.failureCount ? `${summary.failureCount} \u9879\u5931\u8d25` : '',
+  ].filter(Boolean).join('\uff0c')
+  state.playlistSnapshot.status = `${result.partial ? TEXT.playlistSnapshotRestorePartial : TEXT.playlistSnapshotRestoreDone}${detail ? `\uff1a${detail}` : ''}`
+  renderPlaylistSnapshotSettings()
+  showToast(state.playlistSnapshot.status, result.partial ? 'error' : undefined)
+
+  await refreshLibraryFromServer({ reason: 'snapshot-restore', silent: false, force: true })
+  await refreshPlaylistSnapshotInfo()
+}
+
 function applyCacheDirectoryInfo(info = {}) {
   state.cacheDirectory.cacheDirectory = String(info.cacheDirectory || '').trim()
   state.cacheDirectory.customCacheDirectory = String(info.customCacheDirectory || '').trim()
@@ -12367,6 +12609,7 @@ function renderSettings() {
   refs.lyricsButtonToggle.checked = shouldShowLyricsButton()
   syncLyricsButtonVisibility()
   renderCacheDirectorySettings()
+  renderPlaylistSnapshotSettings()
   const spotifyBusy = Boolean(state.spotifyImport.busy)
   const spotifyConnected = Boolean(state.spotifyImport.connected)
   const spotifySyncBusy = Boolean(state.spotifySync.busy)
@@ -12400,6 +12643,9 @@ function renderSettings() {
 function toggleSettingsPanel() {
   const open = refs.settingsPanel.classList.toggle('is-open')
   refs.settingsBackdrop.classList.toggle('hidden', !open)
+  if (open && !state.playlistSnapshot.busy) {
+    void refreshPlaylistSnapshotInfo()
+  }
   if (open && !state.appUpdate.checked && !state.appUpdate.busy) {
     void refreshAppUpdateStatus({ silent: true })
   }
@@ -12791,6 +13037,8 @@ async function chooseCacheDirectory() {
   state.cacheDirectory.busy = false
   if (result?.ok) {
     applyCacheDirectoryInfo(result)
+    state.playlistSnapshot.status = ''
+    await refreshPlaylistSnapshotInfo()
     saveSettings()
     renderSettings()
     showToast('缓存目录已更新，后续缓存会写入新目录')
@@ -12818,6 +13066,8 @@ async function resetCacheDirectory() {
   state.cacheDirectory.busy = false
   if (result?.ok) {
     applyCacheDirectoryInfo(result)
+    state.playlistSnapshot.status = ''
+    await refreshPlaylistSnapshotInfo()
     saveSettings()
     renderSettings()
     showToast('已恢复默认缓存目录')
@@ -13164,6 +13414,7 @@ async function hydrateStoredPreferences() {
   } else {
     await refreshCacheDirectoryInfo()
   }
+  await refreshPlaylistSnapshotInfo()
   state.settings.volumeAssist = normalizeVolumeAssistSettings(result.preferences.volumeAssist)
   state.settings.showLyricsButton = result.preferences.showLyricsButton !== false
   state.settings.artistTrackDisplayLimit = normalizeArtistTrackDisplayLimit(
@@ -14347,14 +14598,11 @@ async function refreshLibraryAfterAi(payloadPlaylist = null) {
       const previousPlaylists = state.playlists.slice()
       const result = await appBridge.refreshLibrary({ reason: 'ai-generated' })
       if (result?.ok && Array.isArray(result.playlists)) {
-        const refreshedPlaylists = sortWallPlaylists(result.playlists.map(normalizePlaylist))
-        const generatedPlaylistId = resolveAiGeneratedPlaylistId(payloadPlaylist, refreshedPlaylists, previousPlaylists)
-        setPlaylists(refreshedPlaylists)
+        applyLibraryRefreshResult(result, { silent: true })
+        const generatedPlaylistId = resolveAiGeneratedPlaylistId(payloadPlaylist, state.playlists, previousPlaylists)
         if (generatedPlaylistId > 0) {
           pinOwnedPlaylistToFront(generatedPlaylistId, { playlists: state.playlists, persist: true, syncServer: true })
           await focusAndFlashPlaylist('owned', generatedPlaylistId)
-        } else {
-          applyFilters({ syncAll: true })
         }
       }
     }

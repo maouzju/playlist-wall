@@ -17,6 +17,12 @@ const { createAppUpdater } = require('./app-updater')
 const { getPlaybackStats, incrementLocalPlayCount, writeCloudPlayCounts } = require('./playback-store')
 const { readPreferences, writePreferences } = require('./preferences-store')
 const { clearSession, getUserDataFilePath, readSession, writeSession } = require('./session-store')
+const {
+  getPlaylistSnapshotDirectoryInfo,
+  readPlaylistSnapshot,
+  restorePlaylistSnapshot,
+  writePlaylistSnapshot,
+} = require('./playlist-snapshot-store')
 const { NeteaseService } = require('./netease-service')
 const { detectAiCli, listOllamaModels } = require('./ai/cli-detect')
 const agentRuntime = require('./ai/agent-runtime')
@@ -77,6 +83,7 @@ let svc = null
 let hydrationRunId = 0
 let flushingPendingSubscribedPlaylistRemovals = false
 const pendingSubscribedPlaylistRemovals = new Map()
+const loginSnapshotUserIds = new Set()
 let mainProcessDiagnosticsRegistered = false
 let windowStateSaveTimer = null
 let displayTopologyListenersRegistered = false
@@ -560,6 +567,26 @@ function getCacheDirectoryDetails() {
   })
 }
 
+function getPlaylistSnapshotDetails() {
+  return getPlaylistSnapshotDirectoryInfo(getCacheDirectory())
+}
+
+function saveLoginPlaylistSnapshot(account, playlists) {
+  const userId = Number(account?.userId || 0)
+  if (userId <= 0 || loginSnapshotUserIds.has(userId)) {
+    return null
+  }
+
+  const result = writePlaylistSnapshot({
+    baseDirectory: getCacheDirectory(),
+    account,
+    playlists,
+  })
+  loginSnapshotUserIds.add(userId)
+  console.log('[snapshot] saved login playlist snapshot', result.filePath)
+  return result
+}
+
 function selectCacheDirectory(ownerWindow) {
   const current = getCacheDirectoryDetails()
   const result = dialog.showOpenDialogSync(ownerWindow || win || null, {
@@ -731,6 +758,7 @@ function normalizePlaylistMeta(playlist) {
     ),
     creatorName: playlist?.creatorName || playlist?.creator?.nickname || '',
     description: String(playlist?.description || playlist?.desc || ''),
+    privacy: Number(playlist?.privacy || 0) === 10 ? 10 : 0,
     playCount: Number(playlist?.playCount || 0),
     copywriter: playlist?.copywriter || '',
     exploreSourceLabel: playlist?.exploreSourceLabel || '',
@@ -1116,6 +1144,7 @@ function saveBootstrapCache(account, playlists) {
       creatorId: playlist.creatorId,
       creatorName: playlist.creatorName || '',
       description: playlist.description || '',
+      privacy: Number(playlist.privacy || 0) === 10 ? 10 : 0,
       sourcePlatform: playlist.sourcePlatform || '',
       platformPlaylistId: playlist.platformPlaylistId || '',
       platformOwnerId: playlist.platformOwnerId || '',
@@ -1555,11 +1584,21 @@ async function hydratePlaylist(playlist) {
   }
 }
 
-async function hydratePlaylistsInBackground(account, playlists) {
+async function hydratePlaylistsInBackground(account, playlists, options = {}) {
   const runId = ++hydrationRunId
-  const pending = playlists.filter((playlist) => playlist.hydrating)
+  const pending = playlists.filter((playlist) => (
+    playlist.hydrating
+    || (options.saveLoginSnapshot && Math.max(Number(playlist.trackCount || 0), playlist.tracks?.length || 0) > 0)
+  ))
 
   if (!pending.length) {
+    if (options.saveLoginSnapshot) {
+      try {
+        saveLoginPlaylistSnapshot(account, playlists)
+      } catch (error) {
+        console.warn('failed to save login playlist snapshot', error)
+      }
+    }
     send('playlist-patch', {
       playlists: [],
       stats: buildStats(playlists),
@@ -1601,6 +1640,13 @@ async function hydratePlaylistsInBackground(account, playlists) {
   }
 
   if (runId === hydrationRunId) {
+    if (options.saveLoginSnapshot) {
+      try {
+        saveLoginPlaylistSnapshot(account, playlists)
+      } catch (error) {
+        console.warn('failed to save login playlist snapshot', error)
+      }
+    }
     send('progress', { message: TEXT.ready, pct: 100 })
   }
 }
@@ -1793,7 +1839,7 @@ async function buildBootstrapPayload() {
 
   send('progress', { message: TEXT.loadingBootstrapReady, pct: 100 })
 
-  void hydratePlaylistsInBackground(account, playlists)
+  void hydratePlaylistsInBackground(account, playlists, { saveLoginSnapshot: true })
 
   const playback = await buildPlaybackPayload(account.userId)
 
@@ -1881,7 +1927,7 @@ async function buildLibraryRefreshPayload() {
   })
 
   saveBootstrapCache(account, playlists)
-  void hydratePlaylistsInBackground(account, playlists)
+  void hydratePlaylistsInBackground(account, playlists, { saveLoginSnapshot: true })
 
   const playback = await buildPlaybackPayload(account.userId)
 
@@ -1928,6 +1974,81 @@ function registerIpc() {
   ipcMain.handle('resetCacheDirectory', async () => {
     try {
       return { ok: true, ...resetCacheDirectoryToDefault() }
+    } catch (error) {
+      return { ok: false, error: error.message || String(error) }
+    }
+  })
+
+  ipcMain.handle('getPlaylistSnapshotInfo', async () => {
+    try {
+      return { ok: true, ...getPlaylistSnapshotDetails() }
+    } catch (error) {
+      return { ok: false, error: error.message || String(error) }
+    }
+  })
+
+  ipcMain.handle('openPlaylistSnapshotDirectory', async () => {
+    try {
+      const details = getPlaylistSnapshotDetails()
+      fs.mkdirSync(details.directory, { recursive: true })
+      const openError = await shell.openPath(details.directory)
+      if (openError) {
+        throw new Error(openError)
+      }
+      return { ok: true, ...getPlaylistSnapshotDetails() }
+    } catch (error) {
+      return { ok: false, error: error.message || String(error) }
+    }
+  })
+
+  ipcMain.handle('restorePlaylistSnapshot', async (event) => {
+    try {
+      const ownerWindow = BrowserWindow.fromWebContents(event.sender)
+      const selectedFiles = dialog.showOpenDialogSync(ownerWindow || win || null, {
+        title: '\u9009\u62e9\u8981\u6062\u590d\u7684\u6b4c\u5355\u5feb\u7167',
+        defaultPath: getPlaylistSnapshotDetails().directory,
+        properties: ['openFile'],
+        filters: [
+          { name: '\u6b4c\u5355\u5feb\u7167', extensions: ['json'] },
+        ],
+      })
+      if (!Array.isArray(selectedFiles) || !selectedFiles[0]) {
+        return { ok: true, canceled: true }
+      }
+
+      const snapshot = readPlaylistSnapshot(selectedFiles[0])
+      const service = ensureServiceReady()
+      const currentAccount = normalizeAccount(await service.getAccount())
+      if (!currentAccount.userId || currentAccount.userId !== snapshot.account.userId) {
+        throw new Error('\u5feb\u7167\u6240\u5c5e\u8d26\u53f7\u4e0e\u5f53\u524d\u767b\u5f55\u8d26\u53f7\u4e0d\u4e00\u81f4')
+      }
+
+      const incompleteHint = snapshot.summary.incompletePlaylistCount > 0
+        ? `\n\n\u6ce8\u610f\uff1a\u5176\u4e2d ${snapshot.summary.incompletePlaylistCount} \u5f20\u6b4c\u5355\u7684\u66f2\u76ee\u5feb\u7167\u4e0d\u5b8c\u6574\uff0c\u53ea\u4f1a\u6062\u590d\u6587\u4ef6\u4e2d\u5df2\u4fdd\u5b58\u7684\u5185\u5bb9\u3002`
+        : ''
+      const confirmation = dialog.showMessageBoxSync(ownerWindow || win || null, {
+        type: 'warning',
+        title: '\u786e\u8ba4\u6062\u590d\u6b4c\u5355\u5feb\u7167',
+        message: `\u5373\u5c06\u6062\u590d ${snapshot.account.nickname || snapshot.account.userId} \u7684 ${snapshot.summary.playlistCount} \u5f20\u6b4c\u5355\u3002`,
+        detail: `\u6062\u590d\u4f1a\u91cd\u65b0\u6536\u85cf\u5df2\u4e22\u5931\u7684\u6b4c\u5355\uff0c\u91cd\u5efa\u5df2\u5220\u9664\u7684\u81ea\u5efa\u6b4c\u5355\uff0c\u5e76\u8865\u56de\u7f3a\u5c11\u7684\u6b4c\u66f2\u3002\u4e0d\u4f1a\u5220\u9664\u5f53\u524d\u5df2\u6709\u7684\u6b4c\u5355\u6216\u6b4c\u66f2\u3002${incompleteHint}`,
+        buttons: ['\u5f00\u59cb\u6062\u590d', '\u53d6\u6d88'],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true,
+      })
+      if (confirmation !== 0) {
+        return { ok: true, canceled: true }
+      }
+
+      await flushPendingSubscribedPlaylistRemovals()
+      const summary = await restorePlaylistSnapshot({ snapshot, service, currentAccount })
+      clearPlaylistCaches()
+      return {
+        ok: true,
+        partial: summary.failureCount > 0,
+        filePath: selectedFiles[0],
+        summary,
+      }
     } catch (error) {
       return { ok: false, error: error.message || String(error) }
     }
@@ -2052,6 +2173,7 @@ function registerIpc() {
       if (payload.status === 'authorized' && payload.cookie) {
         const session = writeSession(payload.cookie)
         clearPlaylistCaches()
+        loginSnapshotUserIds.clear()
         svc = new NeteaseService(payload.cookie)
         return {
           ok: true,
@@ -2074,6 +2196,7 @@ function registerIpc() {
 
   ipcMain.handle('logout', async () => {
     hydrationRunId += 1
+    loginSnapshotUserIds.clear()
 
     try {
       const session = readSession()
