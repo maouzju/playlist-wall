@@ -4,7 +4,9 @@ const path = require('path')
 const SNAPSHOT_FORMAT = 'playlist-wall-playlist-snapshot'
 const SNAPSHOT_VERSION = 1
 const SNAPSHOT_DIRECTORY_NAME = 'playlist-snapshots'
+const SNAPSHOT_RETENTION_PER_ACCOUNT = 30
 const TRACK_BATCH_SIZE = 100
+const SNAPSHOT_FILE_PATTERN = /^netease-(\d+)-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)\.json$/i
 
 function normalizePositiveInteger(value) {
   const normalized = Math.trunc(Number(value || 0))
@@ -128,6 +130,56 @@ function buildSnapshotFileName(snapshot) {
   return `netease-${snapshot.account.userId}-${timestamp}.json`
 }
 
+function cleanupPlaylistSnapshots({
+  baseDirectory,
+  maxPerAccount = SNAPSHOT_RETENTION_PER_ACCOUNT,
+} = {}) {
+  const directory = getPlaylistSnapshotDirectory(baseDirectory)
+  const retentionCount = Math.max(1, Math.trunc(Number(maxPerAccount) || SNAPSHOT_RETENTION_PER_ACCOUNT))
+  let entries = []
+
+  try {
+    entries = fs.readdirSync(directory, { withFileTypes: true })
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      return { directory, deletedCount: 0, remainingCount: 0 }
+    }
+    throw error
+  }
+
+  const snapshotsByAccount = new Map()
+  for (const entry of entries) {
+    if (!entry.isFile()) {
+      continue
+    }
+    const match = entry.name.match(SNAPSHOT_FILE_PATTERN)
+    if (!match) {
+      continue
+    }
+
+    const snapshotEntry = {
+      filePath: path.join(directory, entry.name),
+      createdAtKey: match[2],
+    }
+    const accountSnapshots = snapshotsByAccount.get(match[1]) || []
+    accountSnapshots.push(snapshotEntry)
+    snapshotsByAccount.set(match[1], accountSnapshots)
+  }
+
+  let deletedCount = 0
+  let remainingCount = 0
+  for (const accountSnapshots of snapshotsByAccount.values()) {
+    accountSnapshots.sort((left, right) => right.createdAtKey.localeCompare(left.createdAtKey))
+    remainingCount += Math.min(accountSnapshots.length, retentionCount)
+    for (const snapshotEntry of accountSnapshots.slice(retentionCount)) {
+      fs.rmSync(snapshotEntry.filePath, { force: true })
+      deletedCount += 1
+    }
+  }
+
+  return { directory, deletedCount, remainingCount }
+}
+
 function writePlaylistSnapshot({ baseDirectory, account, playlists, createdAt } = {}) {
   const snapshot = createPlaylistSnapshot({ account, playlists, createdAt })
   const directory = getPlaylistSnapshotDirectory(baseDirectory)
@@ -137,8 +189,9 @@ function writePlaylistSnapshot({ baseDirectory, account, playlists, createdAt } 
   fs.mkdirSync(directory, { recursive: true })
   fs.writeFileSync(temporaryPath, `${JSON.stringify(snapshot)}\n`, 'utf8')
   fs.renameSync(temporaryPath, filePath)
+  const cleanup = cleanupPlaylistSnapshots({ baseDirectory })
 
-  return { snapshot, directory, filePath }
+  return { snapshot, directory, filePath, cleanup }
 }
 
 function readPlaylistSnapshot(filePath) {
@@ -325,7 +378,9 @@ async function restorePlaylistSnapshot({ snapshot: inputSnapshot, service, curre
 module.exports = {
   SNAPSHOT_DIRECTORY_NAME,
   SNAPSHOT_FORMAT,
+  SNAPSHOT_RETENTION_PER_ACCOUNT,
   SNAPSHOT_VERSION,
+  cleanupPlaylistSnapshots,
   createPlaylistSnapshot,
   getPlaylistSnapshotDirectory,
   getPlaylistSnapshotDirectoryInfo,

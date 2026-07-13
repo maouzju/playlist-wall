@@ -5,6 +5,8 @@ const os = require('os')
 const path = require('path')
 
 const {
+  SNAPSHOT_RETENTION_PER_ACCOUNT,
+  cleanupPlaylistSnapshots,
   createPlaylistSnapshot,
   getPlaylistSnapshotDirectoryInfo,
   readPlaylistSnapshot,
@@ -79,6 +81,61 @@ test('writePlaylistSnapshot stores a readable timestamped snapshot without sessi
     assert.equal(info.latestFilePath, result.filePath)
   } finally {
     fs.rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('writePlaylistSnapshot cleans up old generated snapshots after reaching the per-account limit', () => {
+  const baseDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'playlist-wall-snapshot-cleanup-'))
+  try {
+    const snapshotDirectory = path.join(baseDirectory, 'playlist-snapshots')
+    let latestFilePath = ''
+
+    for (let index = 0; index < SNAPSHOT_RETENTION_PER_ACCOUNT + 3; index += 1) {
+      const result = writePlaylistSnapshot({
+        baseDirectory,
+        account: { userId: 1, nickname: 'Tester' },
+        playlists: [],
+        createdAt: new Date(Date.UTC(2026, 0, index + 1)).toISOString(),
+      })
+      latestFilePath = result.filePath
+      fs.utimesSync(result.filePath, new Date(index * 1000), new Date(index * 1000))
+    }
+
+    const generatedFiles = fs.readdirSync(snapshotDirectory)
+      .filter((name) => name.startsWith('netease-1-') && name.endsWith('.json'))
+    assert.equal(generatedFiles.length, SNAPSHOT_RETENTION_PER_ACCOUNT)
+    assert.equal(fs.existsSync(latestFilePath), true)
+    assert.equal(generatedFiles.some((name) => name.includes('2026-01-01')), false)
+  } finally {
+    fs.rmSync(baseDirectory, { recursive: true, force: true })
+  }
+})
+
+test('cleanupPlaylistSnapshots keeps separate limits per account and ignores unrelated JSON files', () => {
+  const baseDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'playlist-wall-snapshot-cleanup-'))
+  try {
+    const snapshotDirectory = path.join(baseDirectory, 'playlist-snapshots')
+    for (const userId of [1, 2]) {
+      for (let index = 0; index < 3; index += 1) {
+        const result = writePlaylistSnapshot({
+          baseDirectory,
+          account: { userId, nickname: `Tester ${userId}` },
+          playlists: [],
+          createdAt: new Date(Date.UTC(2026, userId, index + 1)).toISOString(),
+        })
+        fs.utimesSync(result.filePath, new Date(index * 1000), new Date(index * 1000))
+      }
+    }
+    const unrelatedFile = path.join(snapshotDirectory, 'netease-1-manual-backup.json')
+    fs.writeFileSync(unrelatedFile, '{}\n', 'utf8')
+
+    const cleanup = cleanupPlaylistSnapshots({ baseDirectory, maxPerAccount: 2 })
+
+    assert.equal(cleanup.deletedCount, 2)
+    assert.equal(cleanup.remainingCount, 4)
+    assert.equal(fs.existsSync(unrelatedFile), true)
+  } finally {
+    fs.rmSync(baseDirectory, { recursive: true, force: true })
   }
 })
 
