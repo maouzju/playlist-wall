@@ -1662,10 +1662,6 @@ button:focus-visible,
   cursor: pointer;
 }
 
-.track-row[draggable="true"] {
-  cursor: pointer;
-}
-
 .track-row:hover {
   background: var(--surface-soft);
 }
@@ -1763,6 +1759,30 @@ button.track-row:hover:not(:disabled) {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.track-drag-handle {
+  flex: 0 0 auto;
+  width: calc(10px * var(--ui-scale));
+  color: var(--muted);
+  font-size: calc(9px * var(--ui-scale));
+  line-height: 1;
+  letter-spacing: -0.28em;
+  cursor: grab;
+  opacity: 0.55;
+  user-select: none;
+}
+
+.track-drag-handle:hover {
+  opacity: 1;
+}
+
+.track-row.is-playing .track-drag-handle {
+  color: var(--inverse-muted);
+}
+
+.track-drag-handle:active {
+  cursor: grabbing;
 }
 
 @keyframes track-row-focus-flash {

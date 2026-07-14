@@ -84,7 +84,8 @@ async function dragTrack(page, sourceSelector, targetSelector, placement = 'afte
       throw new Error(`drag target missing: ${sourceSelector} -> ${targetSelector}`)
     }
 
-    const sourceRect = source.getBoundingClientRect()
+    const dragSource = source.querySelector('[data-drag-track]') || source
+    const sourceRect = dragSource.getBoundingClientRect()
     const targetRect = target.getBoundingClientRect()
     const clientX = Math.round(targetRect.left + Math.min(24, Math.max(10, targetRect.width / 2)))
     const clientY = placement === 'before'
@@ -94,7 +95,7 @@ async function dragTrack(page, sourceSelector, targetSelector, placement = 'afte
     const sourceY = Math.round(sourceRect.top + (sourceRect.height / 2))
     const dataTransfer = new DataTransfer()
 
-    source.dispatchEvent(new DragEvent('dragstart', {
+    dragSource.dispatchEvent(new DragEvent('dragstart', {
       bubbles: true,
       cancelable: true,
       clientX: sourceX,
@@ -115,7 +116,7 @@ async function dragTrack(page, sourceSelector, targetSelector, placement = 'afte
       clientY,
       dataTransfer,
     }))
-    source.dispatchEvent(new DragEvent('dragend', {
+    dragSource.dispatchEvent(new DragEvent('dragend', {
       bubbles: true,
       cancelable: true,
       clientX,
@@ -2767,19 +2768,20 @@ test('drag state clears even when dragend only fires on the source row', async (
       throw new Error(`drag source missing: ${selector}`)
     }
 
-    const rect = source.getBoundingClientRect()
+    const dragSource = source.querySelector('[data-drag-track]') || source
+    const rect = dragSource.getBoundingClientRect()
     const clientX = Math.round(rect.left + Math.min(24, Math.max(10, rect.width / 2)))
     const clientY = Math.round(rect.top + (rect.height / 2))
     const dataTransfer = new DataTransfer()
 
-    source.dispatchEvent(new DragEvent('dragstart', {
+    dragSource.dispatchEvent(new DragEvent('dragstart', {
       bubbles: true,
       cancelable: true,
       clientX,
       clientY,
       dataTransfer,
     }))
-    source.dispatchEvent(new DragEvent('dragend', {
+    dragSource.dispatchEvent(new DragEvent('dragend', {
       bubbles: false,
       cancelable: true,
       clientX,
@@ -2808,7 +2810,7 @@ test('native pointer drag can be repeated after drop', async ({ page }) => {
   await waitForWall(page)
 
   const card = page.locator('.playlist-card[data-playlist-id="102"]')
-  const source1 = card.locator('.track-row[data-track-id="102001"]')
+  const source1 = card.locator('.track-row[data-track-id="102001"] .track-drag-handle')
   const target1 = card.locator('.track-row[data-track-id="102003"]')
   await source1.dragTo(target1)
 
@@ -2818,7 +2820,7 @@ test('native pointer drag can be repeated after drop', async ({ page }) => {
     })
   }).toEqual(['102002', '102003', '102001', '102004'])
 
-  const source2 = card.locator('.track-row[data-track-id="102002"]')
+  const source2 = card.locator('.track-row[data-track-id="102002"] .track-drag-handle')
   const target2 = card.locator('.track-row[data-track-id="102004"]')
   await source2.dragTo(target2)
 
@@ -2846,6 +2848,31 @@ test('clicking an owned track keeps the normal pointer cursor', async ({ page })
   await expect.poll(async () => {
     return row.evaluate((node) => getComputedStyle(node).cursor)
   }).toBe('pointer')
+})
+
+test('small pointer movement on a track still switches playback instead of starting a drag', async ({ page }) => {
+  await waitForWall(page)
+  await mockPlayableSongUrl(page, 160)
+
+  const row = page.locator('.playlist-card[data-playlist-id="102"] .track-row[data-track-id="102002"]')
+  await expect(row).toHaveAttribute('draggable', 'false')
+  await expect(row.locator('.track-drag-handle')).toHaveAttribute('draggable', 'true')
+
+  const box = await row.boundingBox()
+  if (!box) {
+    throw new Error('track row is not visible')
+  }
+
+  const x = Math.round(box.x + Math.max(16, box.width * 0.35))
+  const y = Math.round(box.y + (box.height / 2))
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await page.mouse.move(x + 6, y, { steps: 2 })
+  await page.mouse.up()
+
+  await expect.poll(async () => {
+    return String(await page.evaluate(() => window.__mockLastSongUrlRequest?.songId || ''))
+  }).toBe('102002')
 })
 
 test('compact single-line labels keep enough line height for descenders', async ({ page }) => {

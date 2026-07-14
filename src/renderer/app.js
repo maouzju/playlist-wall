@@ -7731,11 +7731,12 @@ function renderTrackRow(track, playlistId) {
       data-playlist-id="${playlistId}"
       data-track-id="${track.id}"
       data-track-name="${escapeHtml(track.name)}"${albumCoverAttr}
-      draggable="${canDrag ? 'true' : 'false'}"
+      draggable="false"
       aria-selected="${isSelected ? 'true' : 'false'}"
     >
       <span class="track-name" title="${escapeHtml(track.name)}">${tierMark}<span class="track-name-label">${escapeHtml(track.name)}</span></span>
       <span class="track-meta" title="${escapeHtml(artists)}">${escapeHtml(artists)}</span>
+      ${canDrag ? '<span class="track-drag-handle" data-drag-track draggable="true" aria-hidden="true" title="\u62d6\u52a8\u6392\u5e8f">\u22ee\u22ee</span>' : ''}
     </button>
   `
 }
@@ -8824,6 +8825,9 @@ function handleWallClick(event) {
     }
 
     togglePlaylistCollapsed(playlistId)
+    return
+  }
+  if (target?.closest('[data-drag-track]')) {
     return
   }
   const addButton = target ? target.closest('[data-add-recommend-track]') : null
@@ -11377,7 +11381,8 @@ function handleWallDragStart(event) {
     return
   }
 
-  const row = target?.closest('.track-row[data-play-track]')
+  const trackDragHandle = target?.closest('[data-drag-track]')
+  const row = trackDragHandle?.closest('.track-row[data-play-track]')
 
   if (!row) {
     event.preventDefault()
