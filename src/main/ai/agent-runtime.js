@@ -76,6 +76,7 @@ function writeMcpConfigFile(provider, mcpEnv) {
   }
 
   let configPath
+  let configOverrides = []
   if (provider === 'codex') {
     // Codex 读 TOML。mcp_servers.<name> 下声明 command/args/env。
     configPath = path.join(dir, 'mcp.toml')
@@ -93,6 +94,17 @@ function writeMcpConfigFile(provider, mcpEnv) {
       '',
     ].join('\n')
     fs.writeFileSync(configPath, toml, 'utf8')
+    // Codex 的 -c 参数只能覆盖具体配置项，不能把一个外部 TOML 路径赋给
+    // mcp_servers.config_file；后者会被当成名为 config_file 的 MCP server。
+    // 直接逐项覆盖可兼容不同电脑上安装的 Codex CLI。
+    const prefix = `mcp_servers.${MCP_SERVER_NAME}`
+    configOverrides = [
+      `${prefix}.command=${JSON.stringify(nodePath)}`,
+      `${prefix}.args=[${JSON.stringify(MCP_SERVER_PATH)}]`,
+      ...Object.entries(serverEnv)
+        .filter(([key]) => /^(NETEASE_|AI_|ELECTRON_RUN_AS_NODE)/.test(key))
+        .map(([key, value]) => `${prefix}.env.${key}=${JSON.stringify(String(value))}`),
+    ]
   } else {
     // Claude 读 JSON（mcpServers.<name>）。
     configPath = path.join(dir, 'mcp.json')
@@ -111,7 +123,7 @@ function writeMcpConfigFile(provider, mcpEnv) {
     }
     fs.writeFileSync(configPath, JSON.stringify(json, null, 2), 'utf8')
   }
-  return { dir, configPath }
+  return { dir, configPath, configOverrides }
 }
 
 // 组织发给 CLI 的提示词：系统指令 + 历史 + 本轮用户输入。
@@ -236,17 +248,18 @@ function parseCodexStreamLine(line, onEvent, acc) {
   }
 }
 
-function buildCliInvocation({ provider, cliPath, model, configPath }) {
+function buildCliInvocation({ provider, cliPath, model, configPath, configOverrides = [] }) {
   if (provider === 'codex') {
     const command = String(cliPath || '').trim() || 'codex'
     const args = [
       'exec',
       '--json',
       '--skip-git-repo-check',
-      '-c',
-      `mcp_servers.config_file=${JSON.stringify(configPath)}`,
       '--dangerously-bypass-approvals-and-sandbox',
     ]
+    for (const override of configOverrides) {
+      args.push('-c', override)
+    }
     if (model) {
       args.push('-m', model)
     }
@@ -310,6 +323,7 @@ async function startChat(sessionId, options = {}) {
     cliPath,
     model,
     configPath: mcp.configPath,
+    configOverrides: mcp.configOverrides,
   })
   const promptText = buildPromptText({ prompt, history, context, permissions })
 
@@ -427,4 +441,6 @@ module.exports = {
   isRunning,
   MCP_SERVER_PATH,
   MCP_SERVER_NAME,
+  buildCliInvocation,
+  writeMcpConfigFile,
 }
