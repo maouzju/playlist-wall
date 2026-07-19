@@ -1,4 +1,5 @@
 const { spawnCli } = require('./cli-spawn')
+const { buildPlaylistAssignmentPrompt } = require('./agent-runtime')
 
 const OLLAMA_TIMEOUT_MS = 900000
 const FAST_API_OPTIONS = {
@@ -313,8 +314,36 @@ async function runOllamaPlaylist(deps, options) {
   }
 }
 
+async function runOllamaAssignmentAnalysis(options = {}) {
+  const {
+    cliPath = '',
+    model = '',
+    assignmentData = {},
+    onEvent = () => {},
+  } = options
+
+  try {
+    onEvent({ type: 'status', message: '正在分析歌曲的歌单归属…' })
+    const raw = await runOllama(
+      cliPath,
+      model,
+      buildPlaylistAssignmentPrompt(assignmentData),
+      null
+    )
+    const parsed = extractJson(raw)
+    if (!parsed || !Array.isArray(parsed.assignments)) {
+      onEvent({ type: 'error', message: 'AI 没有返回可用的歌单归属结果，请重试。' })
+      return
+    }
+    onEvent({ type: 'done', text: raw, assignments: parsed.assignments })
+  } catch (error) {
+    onEvent({ type: 'error', message: `Ollama 执行失败：${error.message || String(error)}` })
+  }
+}
+
 module.exports = {
   runOllamaPlaylist,
+  runOllamaAssignmentAnalysis,
   // 导出给测试/诊断用，不影响主流程。
   buildTasteProfileText,
 }

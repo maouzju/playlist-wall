@@ -3,12 +3,32 @@ const assert = require('node:assert/strict')
 
 const {
   normalizeArtistTrackDisplayLimit,
+  normalizeAiPlaylistAssignments,
   normalizeAudioQualityPreference,
   normalizeCacheDirectoryInput,
   normalizePlaylistOrderIds,
   normalizePreferences,
   normalizeVolumeAssistSettings,
 } = require('../src/main/preferences-store')
+
+test('normalizeAiPlaylistAssignments keeps only valid track to playlist mappings', () => {
+  assert.deepEqual(normalizeAiPlaylistAssignments({
+    101001: 103,
+    invalid: 102,
+    101002: 0,
+  }), {
+    101001: 103,
+  })
+
+  const preferences = normalizePreferences({
+    aiAssistant: {
+      playlistAssignments: { 101001: 103 },
+      playlistAssignmentsAnalyzedAt: 123456,
+    },
+  })
+  assert.deepEqual(preferences.aiAssistant.playlistAssignments, { 101001: 103 })
+  assert.equal(preferences.aiAssistant.playlistAssignmentsAnalyzedAt, 123456)
+})
 
 test('normalizeArtistTrackDisplayLimit clamps invalid values to the supported range', () => {
   assert.equal(normalizeArtistTrackDisplayLimit(undefined), 100)

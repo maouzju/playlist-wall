@@ -126,8 +126,24 @@ function writeMcpConfigFile(provider, mcpEnv) {
   return { dir, configPath, configOverrides }
 }
 
+function buildPlaylistAssignmentPrompt(assignmentData = {}) {
+  const playlists = Array.isArray(assignmentData.playlists) ? assignmentData.playlists : []
+  const tracks = Array.isArray(assignmentData.tracks) ? assignmentData.tracks : []
+  return [
+    '你是音乐分类助手。请把下面每一首待分类歌曲分配到最适合的一张目标歌单。',
+    '必须覆盖每个 trackId，playlistId 只能使用目标歌单中给出的 id。不要创建、修改或删除任何歌单。',
+    '只输出 JSON，不要 Markdown、解释或额外文字。格式：{"assignments":[{"trackId":1,"playlistId":2}]}',
+    '',
+    `目标歌单：${JSON.stringify(playlists)}`,
+    `待分类歌曲：${JSON.stringify(tracks)}`,
+  ].join('\n')
+}
+
 // 组织发给 CLI 的提示词：系统指令 + 历史 + 本轮用户输入。
 function buildPromptText({ prompt, history = [], context = {}, permissions = {} }) {
+  if (context?.task === 'playlist-assignment-analysis') {
+    return buildPlaylistAssignmentPrompt(context.assignmentData)
+  }
   const allowed = []
   if (permissions.generate !== false) {
     allowed.push('新建歌单并加歌')
@@ -443,4 +459,6 @@ module.exports = {
   MCP_SERVER_NAME,
   buildCliInvocation,
   writeMcpConfigFile,
+  buildPromptText,
+  buildPlaylistAssignmentPrompt,
 }

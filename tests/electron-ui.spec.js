@@ -3068,6 +3068,34 @@ test('AI CLI detection button shows progress, restores label, and resets stale s
   await expect(page.locator('#ai-detect-status')).not.toHaveClass(/is-ok/)
 })
 
+test('AI playlist assignment analysis pins the recommended move target to the top', async ({ page }) => {
+  await waitForWall(page, AUTH_PAGE_URL)
+  await page.click('#settings-btn')
+  await setCheckbox(page, '#ai-enabled-toggle', true)
+
+  await page.click('#ai-analyze-assignments-btn')
+  await expect(page.locator('#ai-analyze-assignments-btn')).toBeDisabled()
+  await expect.poll(async () => page.evaluate(() => window.__mockAiChatStartCalls?.at(-1)?.task || '')).toBe('playlist-assignment-analysis')
+
+  await page.evaluate(() => {
+    window.__emitAiChatEvent({
+      type: 'done',
+      assignments: [{ trackId: 101001, playlistId: 103 }],
+      text: '{"assignments":[{"trackId":101001,"playlistId":103}]}',
+    })
+  })
+  await expect(page.locator('#ai-analyze-assignments-status')).toContainText('分析完成')
+
+  await closeSettingsPanel(page)
+  const row = page.locator('.playlist-card[data-playlist-id="101"] .track-row[data-track-id="101001"]')
+  await row.click({ button: 'right' })
+  await page.locator('#context-menu .context-menu-item--submenu-trigger').first().click()
+
+  const firstTarget = page.locator('#context-menu .context-menu-submenu [data-context-action="transfer-track"]').first()
+  await expect(firstTarget).toHaveAttribute('data-target-playlist-id', '103')
+  await expect(firstTarget).toContainText('AI 推荐')
+})
+
 // 打开 AI 聊天面板（启用 AI 助手 + 已登录后入口才出现）。
 async function openAiChatPanel(page) {
   await page.click('#settings-btn')

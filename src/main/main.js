@@ -27,7 +27,7 @@ const {
 const { NeteaseService } = require('./netease-service')
 const { detectAiCli, listOllamaModels } = require('./ai/cli-detect')
 const agentRuntime = require('./ai/agent-runtime')
-const { runOllamaPlaylist } = require('./ai/ollama-runtime')
+const { runOllamaPlaylist, runOllamaAssignmentAnalysis } = require('./ai/ollama-runtime')
 const {
   WINDOW_DEFAULT_MIN_HEIGHT,
   WINDOW_DEFAULT_MIN_WIDTH,
@@ -44,6 +44,58 @@ const {
   createWindowsVolumeAssistWheelListener,
   normalizeVolumeAssistSettings,
 } = require('./volume-assist')
+
+function normalizeAiAssignmentData(input = {}) {
+  const playlists = (Array.isArray(input?.playlists) ? input.playlists : []).flatMap((playlist) => {
+    const id = Number(playlist?.id || 0)
+    if (!Number.isSafeInteger(id) || id <= 0) return []
+    return [{
+      id,
+      name: String(playlist?.name || '').slice(0, 80),
+      sampleTracks: (Array.isArray(playlist?.sampleTracks) ? playlist.sampleTracks : [])
+        .slice(0, 40)
+        .map((value) => String(value || '').slice(0, 120)),
+    }]
+  })
+  const tracks = (Array.isArray(input?.tracks) ? input.tracks : []).flatMap((track) => {
+    const id = Number(track?.id || 0)
+    if (!Number.isSafeInteger(id) || id <= 0) return []
+    return [{
+      id,
+      name: String(track?.name || '').slice(0, 120),
+      artists: (Array.isArray(track?.artists) ? track.artists : []).slice(0, 6).map((value) => String(value || '').slice(0, 80)),
+      album: String(track?.album || '').slice(0, 120),
+    }]
+  })
+  return { playlists, tracks }
+}
+
+function parseAiAssignments(text, assignmentData) {
+  const source = String(text || '')
+  const start = source.indexOf('{')
+  const end = source.lastIndexOf('}')
+  if (start < 0 || end <= start) return []
+  let parsed
+  try {
+    parsed = JSON.parse(source.slice(start, end + 1).replace(/```(?:json)?/gi, '').trim())
+  } catch {
+    return []
+  }
+  return normalizeAiAssignmentResults(parsed?.assignments, assignmentData)
+}
+
+function normalizeAiAssignmentResults(entries, assignmentData) {
+  const trackIds = new Set((assignmentData.tracks || []).map((track) => Number(track.id)))
+  const playlistIds = new Set((assignmentData.playlists || []).map((playlist) => Number(playlist.id)))
+  const seen = new Set()
+  return (Array.isArray(entries) ? entries : []).flatMap((entry) => {
+    const trackId = Number(entry?.trackId || 0)
+    const playlistId = Number(entry?.playlistId || 0)
+    if (!trackIds.has(trackId) || !playlistIds.has(playlistId) || seen.has(trackId)) return []
+    seen.add(trackId)
+    return [{ trackId, playlistId }]
+  })
+}
 
 const HYDRATE_CONCURRENCY = 5
 const PLAYLIST_UNDO_NOTICE_MS = 20000
@@ -2934,9 +2986,34 @@ function registerIpc() {
     }
 
     const provider = ai.provider || 'claude'
-    const onEvent = (event) => send('ai-chat-event', { sessionId, ...event })
+    const task = payload?.task === 'playlist-assignment-analysis' ? payload.task : 'chat'
+    const assignmentData = task === 'playlist-assignment-analysis'
+      ? normalizeAiAssignmentData(payload?.assignmentData)
+      : null
+    if (assignmentData && (!assignmentData.playlists.length || !assignmentData.tracks.length)) {
+      return { ok: false, error: '没有可供分析的歌曲或目标歌单。' }
+    }
+    const onEvent = (event) => {
+      if (task === 'playlist-assignment-analysis' && event?.type === 'done') {
+        const assignments = Array.isArray(event.assignments)
+          ? normalizeAiAssignmentResults(event.assignments, assignmentData)
+          : parseAiAssignments(event.text, assignmentData)
+        send('ai-chat-event', { sessionId, ...event, assignments })
+        return
+      }
+      send('ai-chat-event', { sessionId, ...event })
+    }
 
     if (provider === 'ollama') {
+      if (task === 'playlist-assignment-analysis') {
+        void runOllamaAssignmentAnalysis({
+          cliPath: ai.cliPath || '',
+          model: ai.model || ai.ollamaModel || '',
+          assignmentData,
+          onEvent,
+        })
+        return { ok: true, provider, task }
+      }
       const localStats = getPlaybackStats(userId)
       // 异步执行，立即返回 ok；进度全程通过事件推送。
       void runOllamaPlaylist(
@@ -2966,6 +3043,8 @@ function registerIpc() {
         userId,
         userDataDir: app.getPath('userData'),
         playlistCount: Number(ai.playlistCount || 30),
+        task,
+        assignmentData,
       },
       onEvent,
     })

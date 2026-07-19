@@ -318,6 +318,16 @@ const state = {
     ollamaModel: 'qwen2.5:7b',
     playlistCount: 30,
     permissions: { generate: true, modify: false, delete: false },
+    playlistAssignments: {},
+    playlistAssignmentsAnalyzedAt: 0,
+  },
+  aiAssignment: {
+    busy: false,
+    sessionId: '',
+    batches: [],
+    batchIndex: 0,
+    assignments: {},
+    totalTracks: 0,
   },
   aiChat: {
     open: false,
@@ -696,6 +706,9 @@ function createMockBridge() {
     ownedPlaylistOrderIds: normalizePlaylistOrderIds(storedSettings.ownedPlaylistOrderIds),
     uiScale: normalizeUiScale(storedSettings.uiScale),
     concertsEnabled: Boolean(storedSettings.concertsEnabled),
+    aiAssistant: storedSettings.aiAssistant && typeof storedSettings.aiAssistant === 'object'
+      ? storedSettings.aiAssistant
+      : {},
   }
   const basePlaylists = huge
     ? buildHugeMockPlaylists()
@@ -1101,6 +1114,7 @@ function createMockBridge() {
         ownedPlaylistOrderIds: normalizePlaylistOrderIds(storedPreferences.ownedPlaylistOrderIds),
         uiScale: normalizeUiScale(storedPreferences.uiScale),
         concertsEnabled: Boolean(storedPreferences.concertsEnabled),
+        aiAssistant: storedPreferences.aiAssistant || {},
       },
     }),
     savePreferences: async (preferences) => {
@@ -1159,6 +1173,7 @@ function createMockBridge() {
           ownedPlaylistOrderIds: normalizePlaylistOrderIds(storedPreferences.ownedPlaylistOrderIds),
           uiScale: normalizeUiScale(storedPreferences.uiScale),
           concertsEnabled: Boolean(storedPreferences.concertsEnabled),
+          aiAssistant: storedPreferences.aiAssistant || {},
         },
       }
     },
@@ -1798,9 +1813,12 @@ function createMockBridge() {
       return { ok: true, available: false, error: '模拟环境无 CLI', version: '', provider }
     },
     listOllamaModels: async () => ({ ok: true, models: [] }),
-    aiChatStart: async ({ sessionId } = {}) => {
+    aiChatStart: async (payload = {}) => {
       // 记下最近一次会话 id，供测试钩子派发事件时回填。
-      window.__mockAiChatSessionId = sessionId || ''
+      window.__mockAiChatSessionId = payload.sessionId || ''
+      window.__mockAiChatStartCalls = Array.isArray(window.__mockAiChatStartCalls)
+        ? [...window.__mockAiChatStartCalls, payload]
+        : [payload]
       return { ok: true }
     },
     aiChatCancel: async () => ({ ok: true, cancelled: false }),
@@ -2790,6 +2808,8 @@ function cacheRefs() {
   refs.aiOllamaModelSelect = document.getElementById('ai-ollama-model-select')
   refs.aiPlaylistCountRange = document.getElementById('ai-playlist-count-range')
   refs.aiPlaylistCountValue = document.getElementById('ai-playlist-count-value')
+  refs.aiAnalyzeAssignmentsBtn = document.getElementById('ai-analyze-assignments-btn')
+  refs.aiAnalyzeAssignmentsStatus = document.getElementById('ai-analyze-assignments-status')
   refs.aiPermGenerate = document.getElementById('ai-perm-generate')
   refs.aiPermModify = document.getElementById('ai-perm-modify')
   refs.aiPermDelete = document.getElementById('ai-perm-delete')
@@ -9676,6 +9696,7 @@ function buildContextMenuItems(context) {
       type: 'button',
       playlistId: target.id,
       disabled: target.disabled,
+      hint: target.aiRecommended ? 'AI 推荐' : '',
     }))
     : [{
       action: 'transfer-track',
@@ -9942,6 +9963,10 @@ function getRecommendedTransferTargets(trackInput, options = {}) {
   }
 
   const excludedIds = new Set((options.excludePlaylistIds || []).map((id) => Number(id)).filter((id) => id > 0))
+  const aiPlaylistIds = new Set(tracks
+    .map((track) => Number(state.ai.playlistAssignments?.[String(track.id)] || 0))
+    .filter((playlistId) => playlistId > 0))
+  const aiRecommendedPlaylistId = aiPlaylistIds.size === 1 ? [...aiPlaylistIds][0] : 0
   const candidates = getOwnedPlaylists()
     .filter((playlist) => !excludedIds.has(playlist.id) && !playlist.tracksError)
     .map((playlist) => {
@@ -9953,6 +9978,7 @@ function getRecommendedTransferTargets(trackInput, options = {}) {
         playlist,
         availableCount,
         alreadyContains,
+        aiRecommended: !alreadyContains && playlist.id === aiRecommendedPlaylistId,
         score: alreadyContains
           ? -1
           : scoreTracks.reduce((sum, track) => sum + scoreTrackAgainstPlaylist(track, playlist), 0) / scoreTracks.length,
@@ -9968,7 +9994,8 @@ function getRecommendedTransferTargets(trackInput, options = {}) {
 
   return candidates
     .sort((left, right) =>
-      Number(right.alreadyContains) - Number(left.alreadyContains)
+      Number(right.aiRecommended) - Number(left.aiRecommended)
+      || Number(right.alreadyContains) - Number(left.alreadyContains)
       || right.availableCount - left.availableCount
       || right.score - left.score
       || right.fallbackScore - left.fallbackScore
@@ -9978,6 +10005,7 @@ function getRecommendedTransferTargets(trackInput, options = {}) {
       id: entry.playlist.id,
       name: entry.playlist.name,
       disabled: entry.alreadyContains,
+      aiRecommended: entry.aiRecommended,
     }))
 }
 
@@ -14956,6 +14984,8 @@ async function persistPreferences() {
       model: state.ai.model,
       ollamaModel: state.ai.ollamaModel,
       playlistCount: Number(state.ai.playlistCount) || 30,
+      playlistAssignments: state.ai.playlistAssignments,
+      playlistAssignmentsAnalyzedAt: state.ai.playlistAssignmentsAnalyzedAt,
       permissions: {
         generate: state.ai.permissions.generate !== false,
         modify: Boolean(state.ai.permissions.modify),
@@ -15654,6 +15684,20 @@ async function openQuickAddFromClipboard() {
 /* ===================== AI 歌单助手 ===================== */
 
 const AI_PROVIDER_LABELS = { claude: 'Claude CLI', codex: 'Codex CLI', ollama: 'Ollama' }
+const AI_ASSIGNMENT_BATCH_SIZE = 100
+
+function normalizeAiPlaylistAssignments(raw) {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const normalized = {}
+  for (const [trackIdValue, playlistIdValue] of Object.entries(source)) {
+    const trackId = Number(trackIdValue)
+    const playlistId = Number(playlistIdValue)
+    if (Number.isSafeInteger(trackId) && trackId > 0 && Number.isSafeInteger(playlistId) && playlistId > 0) {
+      normalized[String(trackId)] = playlistId
+    }
+  }
+  return normalized
+}
 
 // 把主进程偏好里的 aiAssistant 读进 state.ai，并刷新所有与 AI 启用状态相关的 UI。
 function applyAiPreferences(raw) {
@@ -15665,6 +15709,8 @@ function applyAiPreferences(raw) {
   state.ai.model = typeof ai.model === 'string' ? ai.model : ''
   state.ai.ollamaModel = typeof ai.ollamaModel === 'string' && ai.ollamaModel ? ai.ollamaModel : 'qwen2.5:7b'
   state.ai.playlistCount = Number(ai.playlistCount) || 30
+  state.ai.playlistAssignments = normalizeAiPlaylistAssignments(ai.playlistAssignments)
+  state.ai.playlistAssignmentsAnalyzedAt = Math.max(0, Number(ai.playlistAssignmentsAnalyzedAt || 0) || 0)
   state.ai.permissions = {
     generate: perms.generate !== false,
     modify: Boolean(perms.modify),
@@ -15700,6 +15746,7 @@ function hydrateAiSettings() {
   refs.aiPermGenerate.checked = state.ai.permissions.generate !== false
   refs.aiPermModify.checked = Boolean(state.ai.permissions.modify)
   refs.aiPermDelete.checked = Boolean(state.ai.permissions.delete)
+  renderAiAssignmentStatus()
   syncAiModelField()
 }
 
@@ -15740,6 +15787,7 @@ async function handleAiSettingsChange() {
   refs.aiSettingsBlock.classList.toggle('hidden', !state.ai.enabled)
   syncAiModelField()
   syncAiEntryVisibility()
+  renderAiAssignmentStatus()
   await persistPreferences()
 }
 
@@ -15753,6 +15801,137 @@ function resetAiDetectStatus(message = '尚未检测', cancelActive = false) {
   }
   refs.aiDetectStatus.textContent = message
   refs.aiDetectStatus.classList.remove('is-ok', 'is-error')
+}
+
+function renderAiAssignmentStatus(message = '') {
+  if (!refs.aiAnalyzeAssignmentsBtn || !refs.aiAnalyzeAssignmentsStatus) return
+  const busy = Boolean(state.aiAssignment.busy)
+  refs.aiAnalyzeAssignmentsBtn.disabled = busy || !state.ai.enabled || !canUseNeteaseFeatures()
+  refs.aiAnalyzeAssignmentsBtn.textContent = busy ? 'AI 分析中…' : 'AI 预分析收藏歌单归属'
+  refs.aiAnalyzeAssignmentsBtn.setAttribute('aria-busy', String(busy))
+  if (message) {
+    refs.aiAnalyzeAssignmentsStatus.textContent = message
+  } else if (state.ai.playlistAssignmentsAnalyzedAt) {
+    const count = Object.keys(state.ai.playlistAssignments || {}).length
+    refs.aiAnalyzeAssignmentsStatus.textContent = `已分析 ${count} 首 · ${new Date(state.ai.playlistAssignmentsAnalyzedAt).toLocaleString()}`
+  } else {
+    refs.aiAnalyzeAssignmentsStatus.textContent = '尚未分析'
+  }
+}
+
+function buildAiAssignmentAnalysisData() {
+  const targets = getOwnedPlaylists().filter((playlist) => !isLikedPlaylist(playlist) && !playlist.tracksError)
+  const likedPlaylists = getOwnedPlaylists().filter((playlist) => isLikedPlaylist(playlist) && !playlist.tracksError)
+  const sources = likedPlaylists.length ? likedPlaylists : getOwnedPlaylists()
+  const seen = new Set()
+  const tracks = sources.flatMap((playlist) => playlist.tracks || []).filter((track) => {
+    const trackId = Number(track?.id || 0)
+    if (trackId <= 0 || seen.has(trackId) || String(track?.sourcePlatform || '') === 'spotify') return false
+    seen.add(trackId)
+    return true
+  })
+  return {
+    targets,
+    tracks,
+    playlists: targets.map((playlist) => ({
+      id: playlist.id,
+      name: playlist.name,
+      sampleTracks: (playlist.tracks || []).slice(0, 30).map((track) =>
+        `${track.name} - ${(track.artists || []).join('/')}`
+      ),
+    })),
+  }
+}
+
+function getFallbackAiAssignment(track, targets) {
+  return targets
+    .filter((playlist) => !(playlist.tracks || []).some((item) => Number(item.id) === Number(track.id)))
+    .map((playlist) => ({ playlistId: playlist.id, score: scoreTrackAgainstPlaylist(track, playlist) }))
+    .sort((left, right) => right.score - left.score || left.playlistId - right.playlistId)[0]?.playlistId || 0
+}
+
+async function startNextAiAssignmentBatch() {
+  const index = state.aiAssignment.batchIndex
+  const batch = state.aiAssignment.batches[index]
+  if (!batch) {
+    const assignments = { ...state.aiAssignment.assignments }
+    for (const track of state.aiAssignment.tracks || []) {
+      if (!assignments[String(track.id)]) {
+        const playlistId = getFallbackAiAssignment(track, state.aiAssignment.targets || [])
+        if (playlistId) assignments[String(track.id)] = playlistId
+      }
+    }
+    state.ai.playlistAssignments = assignments
+    state.ai.playlistAssignmentsAnalyzedAt = Date.now()
+    state.aiAssignment.busy = false
+    state.aiAssignment.sessionId = ''
+    await persistPreferences()
+    renderAiAssignmentStatus(`分析完成：已为 ${Object.keys(assignments).length} 首歌生成推荐归属`)
+    showToast(`AI 已预分析 ${Object.keys(assignments).length} 首收藏歌曲`, 'success')
+    return
+  }
+
+  const sessionId = `ai-assignment-${Date.now()}-${index}`
+  state.aiAssignment.sessionId = sessionId
+  renderAiAssignmentStatus(`正在分析第 ${index + 1}/${state.aiAssignment.batches.length} 批（共 ${state.aiAssignment.totalTracks} 首）…`)
+  const result = await appBridge.aiChatStart({
+    sessionId,
+    task: 'playlist-assignment-analysis',
+    assignmentData: { playlists: state.aiAssignment.playlists, tracks: batch },
+  })
+  if (!result?.ok) {
+    state.aiAssignment.busy = false
+    state.aiAssignment.sessionId = ''
+    renderAiAssignmentStatus(`分析失败：${result?.error || 'AI 启动失败'}`)
+    showToast('AI 预分析失败', 'error')
+  }
+}
+
+async function analyzeAiPlaylistAssignments() {
+  if (state.aiAssignment.busy) return
+  const data = buildAiAssignmentAnalysisData()
+  if (!data.targets.length || !data.tracks.length) {
+    showToast('至少需要“我喜欢的音乐”和一张可移动到的自建歌单', 'error')
+    return
+  }
+  state.aiAssignment.busy = true
+  state.aiAssignment.batchIndex = 0
+  state.aiAssignment.assignments = {}
+  state.aiAssignment.totalTracks = data.tracks.length
+  state.aiAssignment.targets = data.targets
+  state.aiAssignment.tracks = data.tracks
+  state.aiAssignment.playlists = data.playlists
+  state.aiAssignment.batches = []
+  for (let index = 0; index < data.tracks.length; index += AI_ASSIGNMENT_BATCH_SIZE) {
+    state.aiAssignment.batches.push(data.tracks.slice(index, index + AI_ASSIGNMENT_BATCH_SIZE).map((track) => ({
+      id: track.id,
+      name: track.name,
+      artists: track.artists || [],
+      album: track.album || '',
+    })))
+  }
+  await startNextAiAssignmentBatch()
+}
+
+function handleAiAssignmentEvent(payload) {
+  if (!state.aiAssignment.busy || payload?.sessionId !== state.aiAssignment.sessionId) return false
+  if (payload.type === 'status') {
+    renderAiAssignmentStatus(payload.message || 'AI 分析中…')
+  } else if (payload.type === 'done') {
+    for (const entry of Array.isArray(payload.assignments) ? payload.assignments : []) {
+      const trackId = Number(entry?.trackId || 0)
+      const playlistId = Number(entry?.playlistId || 0)
+      if (trackId > 0 && playlistId > 0) state.aiAssignment.assignments[String(trackId)] = playlistId
+    }
+    state.aiAssignment.batchIndex += 1
+    void startNextAiAssignmentBatch()
+  } else if (payload.type === 'error') {
+    state.aiAssignment.busy = false
+    state.aiAssignment.sessionId = ''
+    renderAiAssignmentStatus(`分析失败：${payload.message || 'AI 运行出错'}`)
+    showToast('AI 预分析失败', 'error')
+  }
+  return true
 }
 
 function setAiDetectBusy(busy, provider = refs.aiProviderSelect?.value || state.ai.provider) {
@@ -16013,6 +16192,9 @@ function ensureStreamingAssistant() {
 
 // 处理主进程推来的流式事件。
 function handleAiChatEvent(payload) {
+  if (handleAiAssignmentEvent(payload)) {
+    return
+  }
   if (!payload || payload.sessionId !== state.aiChat.sessionId) {
     return
   }
@@ -16182,6 +16364,7 @@ function bindAiEvents() {
     void handleAiSettingsChange()
   })
   refs.aiDetectBtn.addEventListener('click', () => void detectAiProvider())
+  refs.aiAnalyzeAssignmentsBtn.addEventListener('click', () => void analyzeAiPlaylistAssignments())
   refs.aiCliPathInput.addEventListener('input', () => resetAiDetectStatus('\u5c1a\u672a\u68c0\u6d4b', true))
   refs.aiCliPathInput.addEventListener('change', handleAiSettingsChange)
   refs.aiModelInput.addEventListener('change', handleAiSettingsChange)

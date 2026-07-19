@@ -174,6 +174,20 @@ function normalizeAiPlaylistCount(input) {
   )
 }
 
+function normalizeAiPlaylistAssignments(input) {
+  const raw = input && typeof input === 'object' && !Array.isArray(input) ? input : {}
+  const normalized = {}
+  for (const [trackIdValue, playlistIdValue] of Object.entries(raw).slice(0, 50000)) {
+    const trackId = Number(trackIdValue)
+    const playlistId = Number(playlistIdValue)
+    if (!Number.isSafeInteger(trackId) || trackId <= 0 || !Number.isSafeInteger(playlistId) || playlistId <= 0) {
+      continue
+    }
+    normalized[String(trackId)] = playlistId
+  }
+  return normalized
+}
+
 function normalizeAiAssistantSettings(input = {}) {
   const raw = input && typeof input === 'object' ? input : {}
   const permissions = raw.permissions && typeof raw.permissions === 'object' ? raw.permissions : {}
@@ -188,6 +202,8 @@ function normalizeAiAssistantSettings(input = {}) {
       ? raw.ollamaModel.trim()
       : AI_OLLAMA_MODEL_DEFAULT,
     playlistCount: normalizeAiPlaylistCount(raw.playlistCount),
+    playlistAssignments: normalizeAiPlaylistAssignments(raw.playlistAssignments),
+    playlistAssignmentsAnalyzedAt: Math.max(0, Math.trunc(Number(raw.playlistAssignmentsAnalyzedAt || 0)) || 0),
     permissions: {
       // 生成（新建歌单并加歌）默认允许；修改/删除现有歌单默认关闭，避免误伤。
       generate: permissions.generate !== false,
@@ -387,6 +403,7 @@ module.exports = {
   normalizeVolumeAssistSettings,
   normalizeArtistTrackDisplayLimit,
   normalizePlaylistOrderIds,
+  normalizeAiPlaylistAssignments,
   normalizeLyricsPrefs,
   getDefaultLyricsPrefs,
   normalizeAiAssistantSettings,
