@@ -77,6 +77,23 @@ const CONCERT_ARTIST_TITLE_MATCH_MIN_LENGTH = 2
 const CONCERT_ARTIST_FILTER_LIMIT = 80
 const QUICK_ADD_SEARCH_LIMIT = 10
 const COMMENTS_PAGE_SIZE = 20
+const REMOTE_LIBRARY_PUBLISH_DELAY_MS = 500
+// 远控只需要近实时进度；过短的间隔会在大歌单上频繁序列化队列，拖慢主界面。
+const REMOTE_PLAYBACK_PUBLISH_INTERVAL_MS = 750
+
+function optimizeCoverUrl(value, size = 240) {
+  const raw = String(value || '').trim()
+  if (!raw || raw.startsWith('data:') || raw.startsWith('blob:')) return raw
+  try {
+    const url = new URL(raw)
+    if (/\.music\.126\.net$/i.test(url.hostname)) {
+      const edge = Math.max(48, Math.min(1024, Math.round(Number(size) || 240)))
+      url.searchParams.set('param', `${edge}y${edge}`)
+      return url.toString()
+    }
+  } catch {}
+  return raw
+}
 
 const TEXT = {
   tabOwned: '\u81ea\u5df1\u521b\u5efa',
@@ -434,6 +451,16 @@ const state = {
     error: '',
     errorStage: '',
   },
+  remoteControl: {
+    running: false,
+    busy: false,
+    action: '',
+    clientCount: 0,
+    lanAvailable: true,
+    url: '',
+    qrImage: '',
+    error: '',
+  },
   volumeAssist: {
     recording: false,
     lastSystemAdjustAt: 0,
@@ -481,6 +508,7 @@ const renderRuntime = {
   progressUiLastSecond: -1,
   progressUiLastTotalSecond: -1,
   progressUserSeeking: false,
+  pendingSeekSeconds: null,
   playRecordPauseTimer: 0,
   playbackStatsUiRefreshTimer: 0,
   backgroundUiDirty: false,
@@ -492,6 +520,7 @@ const renderRuntime = {
   lyricsLastTimePushAt: 0,
   lyricsLastTimePushTrackId: null,
   lyricsLastTimePushPlaying: false,
+  playerCoverUrl: '',
   authPollTimer: 0,
   authLoginKey: '',
   contextMenuTrack: null,
@@ -533,6 +562,17 @@ const renderRuntime = {
   playlistEditorState: null,
   quickAddState: null,
   quickAddSearchToken: 0,
+  remoteLibraryPublishTimer: 0,
+  remotePlaybackPublishTimer: 0,
+  remotePlaybackPublishLastAt: 0,
+  remotePlaybackPublishForce: false,
+  remoteQueuePublishPending: false,
+  remoteQueueSource: null,
+  remoteQueueSnapshot: null,
+  remoteQueueIndex: -2,
+  remoteQueueContextKey: '',
+  remoteInitialPublishTimer: 0,
+  remotePublishedSignatures: Object.create(null),
 }
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -615,8 +655,11 @@ function createMockBridge() {
   const volumeAssistWheelListeners = new Set()
   const lyricsWindowStateListeners = new Set()
   const aiChatEventListeners = new Set()
+  const remoteControlStatusListeners = new Set()
+  const remoteControlCommandListeners = new Set()
   const account = { userId: 1, nickname: '\u793a\u4f8b\u8d26\u53f7' }
   let loggedIn = !authRequired
+  let mockRemoteControlRunning = false
   let qrChecks = 0
   let exploreRequestCount = 0
   let artistRequestCount = 0
@@ -1670,6 +1713,56 @@ function createMockBridge() {
       volumeAssistWheelListeners.add(callback)
       return () => volumeAssistWheelListeners.delete(callback)
     },
+    getRemoteControlInfo: async () => {
+      mockRemoteControlRunning = true
+      const result = {
+        ok: true,
+        running: true,
+        port: 45678,
+        clientCount: 0,
+        lanAvailable: true,
+        addresses: ['192.168.1.20'],
+        url: 'http://192.168.1.20:45678/?token=mock-pairing-token',
+        qrImage: buildMockQrImage('mock-pairing-token'),
+      }
+      remoteControlStatusListeners.forEach((listener) => listener(result))
+      return result
+    },
+    rotateRemoteControlToken: async () => {
+      mockRemoteControlRunning = true
+      const token = `mock-pairing-token-${Date.now()}`
+      const result = {
+        ok: true,
+        running: true,
+        port: 45678,
+        clientCount: 0,
+        lanAvailable: true,
+        addresses: ['192.168.1.20'],
+        url: `http://192.168.1.20:45678/?token=${token}`,
+        qrImage: buildMockQrImage(token),
+      }
+      remoteControlStatusListeners.forEach((listener) => listener(result))
+      return result
+    },
+    stopRemoteControl: async () => {
+      mockRemoteControlRunning = false
+      const result = { ok: true, running: false, clientCount: 0, lanAvailable: true }
+      remoteControlStatusListeners.forEach((listener) => listener(result))
+      return result
+    },
+    publishRemoteControlState: (payload) => {
+      window.__mockRemoteControlStates = Array.isArray(window.__mockRemoteControlStates)
+        ? [...window.__mockRemoteControlStates, payload]
+        : [payload]
+    },
+    onRemoteControlCommand: (callback) => {
+      remoteControlCommandListeners.add(callback)
+      return () => remoteControlCommandListeners.delete(callback)
+    },
+    onRemoteControlStatus: (callback) => {
+      remoteControlStatusListeners.add(callback)
+      return () => remoteControlStatusListeners.delete(callback)
+    },
     getLyricsPrefs: async () => ({
       ok: true,
       lyrics: { enabled: mockLyricsWindowOpen },
@@ -1723,11 +1816,33 @@ function createMockBridge() {
       cb(event)
     }
   }
+  window.__mockEmitRemoteControlCommand = (payload = {}) => {
+    if (!mockRemoteControlRunning) return
+    for (const callback of remoteControlCommandListeners) {
+      callback(payload)
+    }
+  }
+  window.__mockEmitRemoteControlStatus = (payload = {}) => {
+    if (Object.prototype.hasOwnProperty.call(payload, 'running')) {
+      mockRemoteControlRunning = Boolean(payload.running)
+    }
+    const status = {
+      ok: true,
+      running: mockRemoteControlRunning,
+      clientCount: 0,
+      lanAvailable: true,
+      ...payload,
+    }
+    for (const callback of remoteControlStatusListeners) {
+      callback(status)
+    }
+    return status
+  }
   return bridge
 }
 
-function buildMockQrImage() {
-  return `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(`
+function buildMockQrImage(marker = '') {
+  const image = `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(`
     <svg xmlns="http://www.w3.org/2000/svg" width="320" height="320" viewBox="0 0 320 320">
       <rect width="320" height="320" fill="#ffffff"/>
       <rect x="18" y="18" width="284" height="284" rx="18" fill="#ffffff" stroke="#111111" stroke-width="10"/>
@@ -1751,6 +1866,7 @@ function buildMockQrImage() {
       <text x="160" y="298" font-size="20" font-family="sans-serif" text-anchor="middle" fill="#111111">\u6b4c\u5355\u5899</text>
     </svg>
   `)}`
+  return marker ? `${image}#${encodeURIComponent(marker)}` : image
 }
 
 function buildHugeMockPlaylists() {
@@ -2549,6 +2665,13 @@ function cacheRefs() {
   refs.settingsPanel = document.getElementById('settings-panel')
   refs.settingsCloseBtn = document.getElementById('settings-close-btn')
   refs.settingsBackdrop = document.getElementById('settings-backdrop')
+  refs.remoteControlPairing = document.getElementById('remote-control-pairing')
+  refs.remoteControlQr = document.getElementById('remote-control-qr')
+  refs.remoteControlAddress = document.getElementById('remote-control-address')
+  refs.remoteControlStartBtn = document.getElementById('remote-control-start-btn')
+  refs.remoteControlRefreshBtn = document.getElementById('remote-control-refresh-btn')
+  refs.remoteControlStopBtn = document.getElementById('remote-control-stop-btn')
+  refs.remoteControlStatus = document.getElementById('remote-control-status')
   refs.playlistEditorBackdrop = document.getElementById('playlist-editor-backdrop')
   refs.playlistEditor = document.getElementById('playlist-editor')
   refs.playlistEditorForm = document.getElementById('playlist-editor-form')
@@ -2726,6 +2849,15 @@ function bindEvents() {
   refs.settingsBtn.addEventListener('click', toggleSettingsPanel)
   refs.settingsBackdrop.addEventListener('click', closeSettingsPanel)
   refs.settingsCloseBtn.addEventListener('click', closeSettingsPanel)
+  refs.remoteControlStartBtn.addEventListener('click', () => {
+    void startRemoteControlPairing()
+  })
+  refs.remoteControlRefreshBtn.addEventListener('click', () => {
+    void refreshRemoteControlPairing()
+  })
+  refs.remoteControlStopBtn.addEventListener('click', () => {
+    void stopRemoteControlPairing()
+  })
   refs.playlistEditorBackdrop.addEventListener('click', closePlaylistEditor)
   refs.playlistEditorCloseBtn.addEventListener('click', closePlaylistEditor)
   refs.playlistEditorCancelBtn.addEventListener('click', closePlaylistEditor)
@@ -2889,22 +3021,30 @@ function bindEvents() {
   document.addEventListener('keydown', markUserInteraction, true)
   refs.progressRange.addEventListener('input', () => {
     renderRuntime.progressUserSeeking = true
-    if (!Number.isFinite(refs.audio.duration) || refs.audio.duration <= 0) return
-    refs.currentTime.textContent = formatTime((Number(refs.progressRange.value) / 1000) * refs.audio.duration)
+    const duration = getProgressDurationSeconds()
+    if (duration <= 0) return
+    refs.currentTime.textContent = formatTime((Number(refs.progressRange.value) / 1000) * duration)
   })
   refs.progressRange.addEventListener('change', () => {
     renderRuntime.progressUserSeeking = false
-    if (!Number.isFinite(refs.audio.duration) || refs.audio.duration <= 0) {
+    const duration = getProgressDurationSeconds()
+    if (duration <= 0) {
       updateProgressUI({ force: true })
       return
     }
-    const nextTime = (Number(refs.progressRange.value) / 1000) * refs.audio.duration
-    refs.audio.currentTime = nextTime
+    const nextTime = (Number(refs.progressRange.value) / 1000) * duration
+    if (Number.isFinite(refs.audio.duration) && refs.audio.duration > 0 && refs.audio.readyState >= 1) {
+      refs.audio.currentTime = Math.min(nextTime, Math.max(0, refs.audio.duration - 0.05))
+    } else {
+      renderRuntime.pendingSeekSeconds = nextTime
+    }
     updateProgressUI({ force: true })
     pushLyricsPlaybackTime({ force: true })
+    scheduleRemotePlaybackPublish()
   })
   refs.volumeRange.addEventListener('input', () => {
     refs.audio.volume = Number(refs.volumeRange.value) / 100
+    scheduleRemotePlaybackPublish()
   })
   refs.audio.addEventListener('play', () => {
     state.isPlaying = true
@@ -2912,6 +3052,7 @@ function bindEvents() {
     syncPlayerButtonState(Boolean(getCurrentTrack()))
     updateProgressUI({ force: true })
     pushLyricsPlaybackTime({ force: true })
+    scheduleRemotePlaybackPublish({ immediate: true })
   })
   refs.audio.addEventListener('pause', () => {
     state.isPlaying = false
@@ -2919,8 +3060,16 @@ function bindEvents() {
     updateProgressUI({ force: true })
     pushLyricsPlaybackTime({ force: true })
     schedulePausePlayRecord()
+    scheduleRemotePlaybackPublish({ immediate: true })
   })
   refs.audio.addEventListener('loadedmetadata', () => {
+    if (Number.isFinite(renderRuntime.pendingSeekSeconds)) {
+      refs.audio.currentTime = Math.min(
+        renderRuntime.pendingSeekSeconds,
+        Math.max(0, Number(refs.audio.duration || 0) - 0.05)
+      )
+      renderRuntime.pendingSeekSeconds = null
+    }
     updatePreviewState()
     updateProgressUI({ force: true })
     renderPlayer()
@@ -2929,6 +3078,15 @@ function bindEvents() {
     scheduleProgressUIUpdate()
     pushLyricsPlaybackTime()
     maybeRecordCurrentTrackPlay()
+    scheduleRemotePlaybackPublish()
+  })
+  refs.audio.addEventListener('seeked', () => {
+    scheduleRemotePlaybackPublish({ immediate: true })
+  })
+  refs.audio.addEventListener('volumechange', () => {
+    // 保留音量辅助调节的 0.2 步进，不能用 Math.round 把 50.2 强制显示成 50。
+    refs.volumeRange.value = String(clamp(refs.audio.volume, 0, 1) * 100)
+    scheduleRemotePlaybackPublish()
   })
   refs.audio.addEventListener('ended', () => {
     maybeRecordCurrentTrackPlay({ force: true })
@@ -2997,6 +3155,456 @@ function wireBridge() {
   if (appBridge && typeof appBridge.onAiChatEvent === 'function') {
     appBridge.onAiChatEvent((payload) => handleAiChatEvent(payload))
   }
+  if (appBridge && typeof appBridge.onRemoteControlCommand === 'function') {
+    appBridge.onRemoteControlCommand((payload) => {
+      void handleRemoteControlCommand(payload)
+    })
+  }
+  if (appBridge && typeof appBridge.onRemoteControlStatus === 'function') {
+    appBridge.onRemoteControlStatus((payload) => {
+      applyRemoteControlStatus(payload)
+    })
+  }
+}
+
+function getRemoteControlDisplayAddress(rawUrl) {
+  const value = String(rawUrl || '').trim()
+  if (!value) return ''
+  try {
+    const url = new URL(value)
+    return `${url.protocol}//${url.host}`
+  } catch {
+    return value.split('?', 1)[0]
+  }
+}
+
+function getRemoteControlStatusText() {
+  const remote = state.remoteControl
+  if (remote.busy) {
+    if (remote.action === 'stop') return '\u6b63\u5728\u505c\u6b62\u624b\u673a\u9065\u63a7...'
+    if (remote.action === 'refresh') return '\u6b63\u5728\u5237\u65b0\u914d\u5bf9\u7801...'
+    return '\u6b63\u5728\u542f\u52a8\u624b\u673a\u9065\u63a7...'
+  }
+  if (remote.error) return remote.error
+  if (!remote.running) return '\u5c1a\u672a\u542f\u52a8'
+  if (!remote.lanAvailable) {
+    return '\u5df2\u542f\u52a8\uff0c\u4f46\u672a\u68c0\u6d4b\u5230\u53ef\u7528\u7684\u5c40\u57df\u7f51\u5730\u5740'
+  }
+  if (remote.clientCount > 0) {
+    return `\u5df2\u8fde\u63a5 ${remote.clientCount} \u53f0\u624b\u673a`
+  }
+  return '\u7b49\u5f85\u624b\u673a\u626b\u7801\u8fde\u63a5'
+}
+
+function renderRemoteControlSettings() {
+  if (!refs.remoteControlStatus) return
+  const remote = state.remoteControl
+  const showPairing = Boolean(remote.running && remote.lanAvailable && remote.qrImage)
+
+  refs.remoteControlPairing?.classList.toggle('hidden', !showPairing)
+  if (refs.remoteControlQr) {
+    if (showPairing) {
+      refs.remoteControlQr.src = remote.qrImage
+    } else {
+      refs.remoteControlQr.removeAttribute('src')
+    }
+  }
+  if (refs.remoteControlAddress) {
+    const address = getRemoteControlDisplayAddress(remote.url)
+    refs.remoteControlAddress.textContent = address ? `\u5c40\u57df\u7f51\u5730\u5740\uff1a${address}` : ''
+  }
+
+  refs.remoteControlStartBtn?.classList.toggle('hidden', remote.running)
+  refs.remoteControlRefreshBtn?.classList.toggle('hidden', !remote.running)
+  refs.remoteControlStopBtn?.classList.toggle('hidden', !remote.running)
+  if (refs.remoteControlStartBtn) refs.remoteControlStartBtn.disabled = remote.busy
+  if (refs.remoteControlRefreshBtn) refs.remoteControlRefreshBtn.disabled = remote.busy
+  if (refs.remoteControlStopBtn) refs.remoteControlStopBtn.disabled = remote.busy
+  refs.remoteControlStatus.textContent = getRemoteControlStatusText()
+  refs.remoteControlStatus.classList.toggle('is-error', Boolean(remote.error) || (remote.running && !remote.lanAvailable))
+}
+
+function clearRemoteControlPublishTimers({ clearSignatures = false } = {}) {
+  if (renderRuntime.remoteInitialPublishTimer && typeof window.cancelIdleCallback === 'function') {
+    window.cancelIdleCallback(renderRuntime.remoteInitialPublishTimer)
+  }
+  window.clearTimeout(renderRuntime.remoteInitialPublishTimer)
+  renderRuntime.remoteInitialPublishTimer = 0
+  window.clearTimeout(renderRuntime.remoteLibraryPublishTimer)
+  window.clearTimeout(renderRuntime.remotePlaybackPublishTimer)
+  renderRuntime.remoteLibraryPublishTimer = 0
+  renderRuntime.remotePlaybackPublishTimer = 0
+  renderRuntime.remotePlaybackPublishLastAt = 0
+  renderRuntime.remotePlaybackPublishForce = false
+  renderRuntime.remoteQueuePublishPending = false
+  renderRuntime.remoteQueueSource = null
+  renderRuntime.remoteQueueSnapshot = null
+  renderRuntime.remoteQueueIndex = -2
+  renderRuntime.remoteQueueContextKey = ''
+  if (clearSignatures) {
+    renderRuntime.remotePublishedSignatures = Object.create(null)
+  }
+}
+
+function applyRemoteControlStatus(payload = {}) {
+  if (!payload || typeof payload !== 'object') return
+  const remote = state.remoteControl
+  const wasRunning = remote.running
+
+  if (Object.prototype.hasOwnProperty.call(payload, 'running')) {
+    remote.running = Boolean(payload.running)
+  }
+  if (Object.prototype.hasOwnProperty.call(payload, 'clientCount')) {
+    remote.clientCount = Math.max(0, Math.trunc(Number(payload.clientCount || 0) || 0))
+  }
+  if (Object.prototype.hasOwnProperty.call(payload, 'lanAvailable')) {
+    remote.lanAvailable = payload.lanAvailable !== false
+  }
+  if (Object.prototype.hasOwnProperty.call(payload, 'url')) {
+    remote.url = String(payload.url || '')
+  }
+  if (Object.prototype.hasOwnProperty.call(payload, 'qrImage')) {
+    remote.qrImage = String(payload.qrImage || '')
+  }
+
+  remote.error = payload.ok === false ? String(payload.error || '\u542f\u52a8\u624b\u673a\u9065\u63a7\u5931\u8d25') : ''
+  if (!remote.running) {
+    remote.clientCount = 0
+    remote.url = ''
+    remote.qrImage = ''
+  }
+  renderRemoteControlSettings()
+
+  if (!wasRunning && remote.running) {
+    publishAllRemoteControlState({ force: true })
+  } else if (wasRunning && !remote.running) {
+    clearRemoteControlPublishTimers({ clearSignatures: true })
+  }
+}
+
+async function runRemoteControlPairingAction(action, invoke) {
+  if (state.remoteControl.busy || typeof invoke !== 'function') return false
+  state.remoteControl.busy = true
+  state.remoteControl.action = action
+  state.remoteControl.error = ''
+  renderRemoteControlSettings()
+
+  try {
+    const result = await invoke()
+    applyRemoteControlStatus(result || { ok: false, error: '\u624b\u673a\u9065\u63a7\u670d\u52a1\u672a\u8fd4\u56de\u72b6\u6001' })
+    if (!result?.ok) {
+      return false
+    }
+    if (result.running) {
+      publishAllRemoteControlState({ force: action === 'refresh' })
+    }
+    return true
+  } catch (error) {
+    applyRemoteControlStatus({ ok: false, error: error?.message || String(error) })
+    return false
+  } finally {
+    state.remoteControl.busy = false
+    state.remoteControl.action = ''
+    renderRemoteControlSettings()
+  }
+}
+
+function startRemoteControlPairing() {
+  return runRemoteControlPairingAction('start', appBridge && typeof appBridge.getRemoteControlInfo === 'function'
+    ? () => appBridge.getRemoteControlInfo()
+    : null)
+}
+
+function refreshRemoteControlPairing() {
+  return runRemoteControlPairingAction('refresh', appBridge && typeof appBridge.rotateRemoteControlToken === 'function'
+    ? () => appBridge.rotateRemoteControlToken()
+    : null)
+}
+
+function stopRemoteControlPairing() {
+  return runRemoteControlPairingAction('stop', appBridge && typeof appBridge.stopRemoteControl === 'function'
+    ? () => appBridge.stopRemoteControl()
+    : null)
+}
+
+function buildRemoteTrack(track) {
+  if (!track || typeof track !== 'object') return null
+  return {
+    id: Number(track.id || 0),
+    name: String(track.name || ''),
+    artists: Array.isArray(track.artists) ? track.artists.map((artist) => String(artist || '')).filter(Boolean) : [],
+    album: String(track.album || ''),
+    albumCoverUrl: String(track.albumCoverUrl || ''),
+    durationMs: Math.max(0, Math.round(Number(track.durationMs || 0) || 0)),
+    sourcePlatform: getTrackSourcePlatform(track),
+  }
+}
+
+function buildRemotePlaylist(playlist, category) {
+  const id = Number(playlist?.id || 0)
+  const tracks = (playlist?.tracks || []).map(buildRemoteTrack).filter((track) => track && track.id > 0)
+  return {
+    id,
+    key: `${category}:${id}`,
+    name: String(playlist?.name || ''),
+    coverUrl: String(playlist?.coverUrl || playlist?.dominantAlbumCoverUrl || ''),
+    category,
+    creatorName: String(playlist?.creatorName || ''),
+    sourcePlatform: getPlaylistSourcePlatform(playlist),
+    trackCount: Math.max(0, Number(playlist?.trackCount || tracks.length || 0) || 0),
+    hydrating: Boolean(playlist?.hydrating),
+    tracksError: String(playlist?.tracksError || ''),
+    tracks,
+  }
+}
+
+function buildRemoteLibraryState() {
+  const groups = [
+    ['owned', getOwnedPlaylists()],
+    ['spotify', getSpotifyPlaylists()],
+    ['subscribed', getSubscribedPlaylists()],
+    ['explore', getExplorePlaylists()],
+    ['artists', getArtistPlaylists()],
+    ['concerts', getConcertPlaylists()],
+  ]
+  const playlists = []
+  const seenKeys = new Set()
+  for (const [category, items] of groups) {
+    for (const playlist of items || []) {
+      const remotePlaylist = buildRemotePlaylist(playlist, category)
+      if (!Number.isSafeInteger(remotePlaylist.id) || remotePlaylist.id === 0 || seenKeys.has(remotePlaylist.key)) continue
+      seenKeys.add(remotePlaylist.key)
+      playlists.push(remotePlaylist)
+    }
+  }
+
+  const account = state.account
+    ? {
+      userId: Number(state.account.userId || 0),
+      nickname: String(state.account.nickname || ''),
+      avatarUrl: String(state.account.avatarUrl || ''),
+      sourcePlatform: String(state.account.sourcePlatform || (state.neteaseAuthenticated ? 'netease' : '')),
+    }
+    : null
+  return { ready: Boolean(account), account, playlists }
+}
+
+function getRemotePlaybackContextLabel() {
+  const playlist = state.queuePlaylistId === null ? null : getPlaylistById(state.queuePlaylistId)
+  return String(state.queueContextLabel || playlist?.name || '')
+}
+
+function getRemotePlaybackDurationSeconds(track = getCurrentTrack()) {
+  const mediaDuration = Number(refs.audio?.duration || 0)
+  if (Number.isFinite(mediaDuration) && mediaDuration > 0) return mediaDuration
+  const trackDuration = Number(track?.durationMs || 0) / 1000
+  return Number.isFinite(trackDuration) && trackDuration > 0 ? trackDuration : 0
+}
+
+function buildRemotePlaybackState() {
+  const track = getCurrentTrack()
+  const positionSeconds = Number(refs.audio?.currentTime || 0)
+  return {
+    track: buildRemoteTrack(track),
+    isPlaying: Boolean(state.isPlaying),
+    isResolving: Boolean(state.isResolving),
+    positionSeconds: Number.isFinite(positionSeconds) ? Math.max(0, positionSeconds) : 0,
+    durationSeconds: getRemotePlaybackDurationSeconds(track),
+    volume: Number.isFinite(refs.audio?.volume) ? clamp(refs.audio.volume, 0, 1) : 0,
+    shuffle: Boolean(state.shuffle),
+    repeat: ['all', 'one', 'off'].includes(state.repeat) ? state.repeat : 'all',
+    queueIndex: Number.isSafeInteger(state.queueIndex) ? state.queueIndex : -1,
+    contextLabel: getRemotePlaybackContextLabel(),
+  }
+}
+
+function buildRemoteQueueState() {
+  const queue = state.queue || []
+  const contextKey = `${state.queuePlaylistId ?? ''}|${state.queueContextLabel || ''}`
+  if (
+    renderRuntime.remoteQueueSource === queue
+    && renderRuntime.remoteQueueIndex === state.queueIndex
+    && renderRuntime.remoteQueueContextKey === contextKey
+    && renderRuntime.remoteQueueSnapshot
+  ) {
+    return renderRuntime.remoteQueueSnapshot
+  }
+
+  const snapshot = {
+    items: queue.map(buildRemoteTrack).filter((track) => track && track.id > 0),
+    index: Number.isSafeInteger(state.queueIndex) ? state.queueIndex : -1,
+    contextLabel: getRemotePlaybackContextLabel(),
+    playlistId: Number.isSafeInteger(Number(state.queuePlaylistId)) && Number(state.queuePlaylistId) !== 0
+      ? Number(state.queuePlaylistId)
+      : null,
+  }
+  renderRuntime.remoteQueueSource = queue
+  renderRuntime.remoteQueueSnapshot = snapshot
+  renderRuntime.remoteQueueIndex = state.queueIndex
+  renderRuntime.remoteQueueContextKey = contextKey
+  return snapshot
+}
+
+function publishRemoteControlChannel(channel, channelState, { force = false } = {}) {
+  if (!state.remoteControl.running || !appBridge || typeof appBridge.publishRemoteControlState !== 'function') {
+    return false
+  }
+
+  let signature = ''
+  try {
+    signature = JSON.stringify(channelState)
+  } catch (error) {
+    console.warn('failed to serialize remote control state', error)
+    return false
+  }
+  if (!force && renderRuntime.remotePublishedSignatures[channel] === signature) {
+    return false
+  }
+
+  try {
+    appBridge.publishRemoteControlState({ channel, state: channelState })
+    renderRuntime.remotePublishedSignatures[channel] = signature
+    return true
+  } catch (error) {
+    console.warn('failed to publish remote control state', error)
+    return false
+  }
+}
+
+function publishAllRemoteControlState({ force = false } = {}) {
+  if (!state.remoteControl.running) return
+  window.clearTimeout(renderRuntime.remoteInitialPublishTimer)
+  window.clearTimeout(renderRuntime.remoteLibraryPublishTimer)
+  window.clearTimeout(renderRuntime.remotePlaybackPublishTimer)
+  renderRuntime.remoteLibraryPublishTimer = 0
+  renderRuntime.remotePlaybackPublishTimer = 0
+  renderRuntime.remotePlaybackPublishForce = false
+  renderRuntime.remoteQueuePublishPending = false
+  const publish = () => {
+    renderRuntime.remoteInitialPublishTimer = 0
+    if (!state.remoteControl.running) return
+    publishRemoteControlChannel('library', buildRemoteLibraryState(), { force })
+    publishRemoteControlChannel('playback', buildRemotePlaybackState(), { force })
+    publishRemoteControlChannel('queue', buildRemoteQueueState(), { force })
+    renderRuntime.remotePlaybackPublishLastAt = Date.now()
+  }
+  // 让切换设置/启动遥控先完成当前界面绘制，再在空闲任务中序列化完整歌单。
+  if (typeof window.requestIdleCallback === 'function') {
+    renderRuntime.remoteInitialPublishTimer = window.requestIdleCallback(publish, { timeout: 400 })
+  } else {
+    renderRuntime.remoteInitialPublishTimer = window.setTimeout(publish, 0)
+  }
+}
+
+function scheduleRemoteLibraryPublish({ immediate = false, force = false } = {}) {
+  if (!state.remoteControl.running) return
+  window.clearTimeout(renderRuntime.remoteLibraryPublishTimer)
+  renderRuntime.remoteLibraryPublishTimer = 0
+  const publish = () => {
+    renderRuntime.remoteLibraryPublishTimer = 0
+    publishRemoteControlChannel('library', buildRemoteLibraryState(), { force })
+  }
+  if (immediate) {
+    publish()
+  } else {
+    renderRuntime.remoteLibraryPublishTimer = window.setTimeout(publish, REMOTE_LIBRARY_PUBLISH_DELAY_MS)
+  }
+}
+
+function flushRemotePlaybackPublish() {
+  window.clearTimeout(renderRuntime.remotePlaybackPublishTimer)
+  renderRuntime.remotePlaybackPublishTimer = 0
+  if (!state.remoteControl.running) {
+    renderRuntime.remotePlaybackPublishForce = false
+    renderRuntime.remoteQueuePublishPending = false
+    return
+  }
+
+  const force = renderRuntime.remotePlaybackPublishForce
+  const includeQueue = renderRuntime.remoteQueuePublishPending
+  renderRuntime.remotePlaybackPublishForce = false
+  renderRuntime.remoteQueuePublishPending = false
+  publishRemoteControlChannel('playback', buildRemotePlaybackState(), { force })
+  if (includeQueue) {
+    publishRemoteControlChannel('queue', buildRemoteQueueState(), { force })
+  }
+  renderRuntime.remotePlaybackPublishLastAt = Date.now()
+}
+
+function scheduleRemotePlaybackPublish({ includeQueue = false, immediate = false, force = false } = {}) {
+  if (!state.remoteControl.running) return
+  renderRuntime.remoteQueuePublishPending = renderRuntime.remoteQueuePublishPending || includeQueue
+  renderRuntime.remotePlaybackPublishForce = renderRuntime.remotePlaybackPublishForce || force
+
+  if (force && immediate) {
+    flushRemotePlaybackPublish()
+    return
+  }
+  if (renderRuntime.remotePlaybackPublishTimer) return
+
+  const elapsed = Date.now() - renderRuntime.remotePlaybackPublishLastAt
+  const delay = Math.max(0, REMOTE_PLAYBACK_PUBLISH_INTERVAL_MS - elapsed)
+  if (immediate && delay === 0) {
+    flushRemotePlaybackPublish()
+    return
+  }
+  renderRuntime.remotePlaybackPublishTimer = window.setTimeout(flushRemotePlaybackPublish, delay)
+}
+
+async function handleRemoteControlCommand(command = {}) {
+  const action = String(command?.action || '')
+  const payload = command?.payload && typeof command.payload === 'object' ? command.payload : {}
+  try {
+    if (action === 'toggle-playback') {
+      togglePlayback()
+    } else if (action === 'play') {
+      if (!state.isPlaying || refs.audio.paused) togglePlayback()
+    } else if (action === 'pause') {
+      if (!refs.audio.paused) refs.audio.pause()
+    } else if (action === 'previous') {
+      previousTrack()
+    } else if (action === 'next') {
+      nextTrack({ fromEnded: false })
+    } else if (action === 'play-track') {
+      await playFromPlaylist(Number(payload.playlistId), Number(payload.trackId))
+    } else if (action === 'play-queue-index') {
+      await playQueueIndex(Math.trunc(Number(payload.index)))
+    } else if (action === 'seek') {
+      const track = getCurrentTrack()
+      const requestedPosition = Number(payload.positionSeconds)
+      if (track && Number.isFinite(requestedPosition)) {
+        const duration = getRemotePlaybackDurationSeconds(track)
+        refs.audio.currentTime = clamp(requestedPosition, 0, duration > 0 ? duration : 24 * 60 * 60)
+        updateProgressUI({ force: true })
+        pushLyricsPlaybackTime({ force: true })
+      }
+    } else if (action === 'set-volume') {
+      const volume = Number(payload.volume)
+      if (Number.isFinite(volume)) {
+        refs.audio.volume = clamp(volume, 0, 1)
+        refs.volumeRange.value = String(Math.round(refs.audio.volume * 100))
+      }
+    } else if (action === 'set-shuffle' && typeof payload.enabled === 'boolean') {
+      if (state.shuffle !== payload.enabled) {
+        state.shuffle = payload.enabled
+        if (state.shuffle) regenerateShuffleOrder()
+        renderPlayer()
+      }
+    } else if (action === 'set-repeat' && ['all', 'one', 'off'].includes(payload.mode)) {
+      if (state.repeat !== payload.mode) {
+        state.repeat = payload.mode
+        renderPlayer()
+      }
+    } else {
+      return
+    }
+  } catch (error) {
+    console.warn('failed to handle remote control command', error)
+  }
+  scheduleRemotePlaybackPublish({
+    includeQueue: ['previous', 'next', 'play-track', 'play-queue-index'].includes(action),
+    immediate: true,
+  })
 }
 
 function hasExternalLibraryRefreshSupport() {
@@ -4541,12 +5149,14 @@ function setConcertEvents(events) {
   state.concertEvents = Array.isArray(events) ? events : []
   rebuildConcertPlaylists()
   state.concertsLoaded = true
+  scheduleRemoteLibraryPublish()
 }
 
 function setConcertPlaylists(playlists) {
   state.concertPlaylists = Array.isArray(playlists) ? playlists : []
   state.concertsLoaded = true
   refreshPlaylistMap()
+  scheduleRemoteLibraryPublish()
 }
 
 async function loadConcertPlaylists({ force = false } = {}) {
@@ -4904,6 +5514,7 @@ function resetAppState() {
   renderRuntime.progressUiLastSecond = -1
   renderRuntime.progressUiLastTotalSecond = -1
   renderRuntime.progressUserSeeking = false
+  renderRuntime.pendingSeekSeconds = null
   renderRuntime.lyricsLastTimePushAt = 0
   renderRuntime.lyricsLastTimePushTrackId = null
   renderRuntime.lyricsLastTimePushPlaying = false
@@ -4957,6 +5568,7 @@ function resetAppState() {
   state.currentPlaybackRequestedQuality = ''
   state.currentPlaybackResolvedLevel = ''
   state.spotifySync.busy = false
+  scheduleRemoteLibraryPublish({ immediate: true })
   renderPlayer()
 }
 
@@ -5593,6 +6205,7 @@ function replaceArtistPlaylistByKey(artistKey, nextPlaylist) {
   state.artistPlaylistIdByKey = new Map(nextArtistPlaylists.map((playlist) => [playlist.artistKey, playlist.id]))
   refreshPlaylistMap()
   syncQueueWithPlaylists()
+  scheduleRemoteLibraryPublish()
   return true
 }
 
@@ -5644,12 +6257,14 @@ function setPlaylists(playlists) {
   refreshPlaylistMap()
   silentlyPreloadArtistPlaylists()
   refreshAllRecommendationTracks()
+  scheduleRemoteLibraryPublish()
 }
 
 function setSpotifyPlaylists(playlists) {
   state.spotifyPlaylists = playlists
   refreshPlaylistMap()
   refreshAllRecommendationTracks()
+  scheduleRemoteLibraryPublish()
 }
 
 function setExplorePlaylists(playlists, query = '', options = {}) {
@@ -5658,6 +6273,7 @@ function setExplorePlaylists(playlists, query = '', options = {}) {
   state.exploreQuery = normalizeQuery(query)
   state.exploreArtistSearchRef = String(options.artistSearchRef || '').trim()
   refreshPlaylistMap()
+  scheduleRemoteLibraryPublish()
 }
 
 function resolveDominantAlbumCover(tracks, fallbackCoverUrl) {
@@ -6579,7 +7195,7 @@ function renderDirectSongRows(tracks) {
       && Number(state.queuePlaylistId || 0) === playlistId
       && Number(state.currentTrackId || 0) === Number(track.id || 0)
     const cover = track.albumCoverUrl
-      ? `<img class="direct-song-row__cover" src="${escapeHtml(track.albumCoverUrl)}" alt="">`
+      ? `<img class="direct-song-row__cover" loading="lazy" decoding="async" src="${escapeHtml(optimizeCoverUrl(track.albumCoverUrl, 96))}" alt="">`
       : '<span class="direct-song-row__cover direct-song-row__cover--empty"></span>'
     return `
       <button class="direct-song-row${isPlaying ? ' is-playing' : ''}" type="button" data-direct-song-track-id="${track.id}">
@@ -7424,12 +8040,13 @@ function getPlaylistHeaderRenderKey(playlist, totalCount) {
 function renderPlaylistHeader(playlist, totalCount) {
   const collapsed = isPlaylistCollapsed(playlist)
   const collapseLabel = collapsed ? TEXT.expandPlaylist : TEXT.collapsePlaylist
-  const coverStyle = playlist.dominantAlbumCoverUrl
-    ? ` style="--playlist-cover-image: url('${escapeHtml(playlist.dominantAlbumCoverUrl)}');"`
+  const coverUrl = optimizeCoverUrl(playlist.dominantAlbumCoverUrl, 220)
+  const coverStyle = coverUrl
+    ? ` style="--playlist-cover-image: url('${escapeHtml(coverUrl)}');"`
     : ''
 
   return `
-    <div class="playlist-header${playlist.dominantAlbumCoverUrl ? ' has-cover' : ''}"${coverStyle}>
+    <div class="playlist-header${coverUrl ? ' has-cover' : ''}"${coverStyle}>
       <button
         class="playlist-header-main"
         type="button"
@@ -7717,7 +8334,7 @@ function renderTrackRow(track, playlistId) {
   const isSelected = isTrackSelected(playlistId, track.id)
   const isFocusFlashing = renderRuntime.focusFlashTrackKey === getTrackSelectionKey(playlistId, track.id)
   const artists = track.artists.join('\u3001') || '\u672a\u77e5\u827a\u4eba'
-  const albumCoverUrl = track.albumCoverUrl || ''
+  const albumCoverUrl = optimizeCoverUrl(track.albumCoverUrl, 96)
   const albumCoverAttr = albumCoverUrl
     ? ` data-album-cover-url="${escapeHtml(albumCoverUrl)}"`
     : ''
@@ -8356,6 +8973,7 @@ function syncRecommendationQueueWithVisibleTracks(playlistId, tracks) {
 
   state.queue = tracks
   state.queueIndex = nextIndex
+  scheduleRemotePlaybackPublish({ includeQueue: true })
 }
 
 function processRecommendationQueue() {
@@ -10786,6 +11404,7 @@ function applyPlaylistMovePlan(plan) {
     void syncPlaylistOrderToServer(plan.orderIds)
   }
 
+  scheduleRemoteLibraryPublish()
   applyFilters({ syncAll: true })
 }
 
@@ -11509,6 +12128,7 @@ function clearCurrentPlayback() {
   state.playRecord = null
   state.currentPlaybackRequestedQuality = ''
   state.currentPlaybackResolvedLevel = ''
+  scheduleRemotePlaybackPublish({ includeQueue: true })
 }
 
 async function addDirectSongTrackFromContextMenu(targetPlaylistId) {
@@ -11907,6 +12527,7 @@ function replaceQueueTrackAt(index, track) {
   if (state.shuffleOrderQueue) {
     state.shuffleOrderQueue = state.queue
   }
+  scheduleRemotePlaybackPublish({ includeQueue: true })
 }
 
 async function playSpotifyPlaylist(playlist, trackId) {
@@ -12113,8 +12734,13 @@ async function resolveQueueTrackSource(track, options = {}) {
   state.currentTrackId = track.id
   state.isResolving = true
   state.isPreview = false
-  syncWallPlaybackState()
+  // 切歌时先把底部标题/元数据刷出来；歌单墙高亮和搜索面板属于次要工作，放到下一帧。
   renderPlayer()
+  const syncPlaybackDecorations = () => {
+    if (state.currentTrackId === track.id && state.isResolving) syncWallPlaybackState()
+  }
+  if (typeof window.requestAnimationFrame === 'function') window.requestAnimationFrame(syncPlaybackDecorations)
+  else syncPlaybackDecorations()
   void pushLyricsForCurrentTrack()
 
   const token = ++state.playToken
@@ -12538,6 +13164,7 @@ function cycleRepeatMode() {
 }
 
 function renderPlayer() {
+  scheduleRemotePlaybackPublish({ includeQueue: true })
   const track = getCurrentTrack()
   refs.locateCurrentBtn.disabled = !track || !state.queuePlaylistId
   syncPlayerButtonState(Boolean(track))
@@ -12552,10 +13179,11 @@ function renderPlayer() {
 
   const playlist = state.queuePlaylistId ? getPlaylistById(state.queuePlaylistId) : null
   const contextLabel = state.queueContextLabel || playlist?.name || ''
-  updatePlayerCover(track)
+  // 先更新文字和进度，再更新封面；网络图片解码不能阻塞切歌后的标题反馈。
   refs.playerTitle.textContent = state.isResolving ? `${TEXT.resolving}${track.name}` : track.name
   refs.playerMeta.textContent = [track.artists.join('\u3001'), contextLabel, state.isPreview ? TEXT.previewTrack : ''].filter(Boolean).join(' / ')
   updateProgressUI()
+  updatePlayerCover(track)
 }
 
 function updatePlayerCover(track) {
@@ -12563,7 +13191,11 @@ function updatePlayerCover(track) {
     return
   }
 
-  const coverUrl = track?.albumCoverUrl || ''
+  const coverUrl = optimizeCoverUrl(track?.albumCoverUrl || '', 512)
+  if (renderRuntime.playerCoverUrl === coverUrl) {
+    return
+  }
+  renderRuntime.playerCoverUrl = coverUrl
   if (!coverUrl) {
     refs.playerCover.classList.add('hidden')
     refs.playerCoverImage.removeAttribute('src')
@@ -12572,6 +13204,8 @@ function updatePlayerCover(track) {
   }
 
   refs.playerCover.classList.remove('hidden')
+  refs.playerCoverImage.loading = 'eager'
+  refs.playerCoverImage.decoding = 'async'
   refs.playerCoverImage.src = coverUrl
   refs.playerCoverImage.alt = `${track?.name || '\u6b4c\u66f2'} \u4e13\u8f91\u5c01\u9762`
 }
@@ -13222,7 +13856,7 @@ function renderCommentsPanel() {
     Array.isArray(track?.artists) ? track.artists.join(' / ') : '',
     track?.album || '',
   ].filter(Boolean).join(' · ')
-  const coverUrl = String(track?.albumCoverUrl || '')
+  const coverUrl = optimizeCoverUrl(String(track?.albumCoverUrl || ''), 180)
   refs.commentsTrackCover.classList.toggle('hidden', !coverUrl)
   if (coverUrl) {
     refs.commentsTrackCover.src = coverUrl
@@ -13436,6 +14070,7 @@ function applyCacheDirectoryInfo(info = {}) {
 
 function renderSettings() {
   syncSpotifyImportActionLabels()
+  renderRemoteControlSettings()
   applyUiScale(state.settings.uiScale)
   refs.playlistRecommendationsToggle.checked = Boolean(state.settings.showPlaylistRecommendations)
   refs.likedPlaylistDisplayModeSelect.value = normalizeLikedPlaylistDisplayMode(
@@ -14430,13 +15065,20 @@ function syncPlayerButtonState(hasTrack) {
   }
 }
 
+function getProgressDurationSeconds() {
+  const mediaDuration = Number(refs.audio?.duration || 0)
+  if (Number.isFinite(mediaDuration) && mediaDuration > 0) return mediaDuration
+  const trackDuration = Number(getCurrentTrack()?.durationMs || 0) / 1000
+  return Number.isFinite(trackDuration) && trackDuration > 0 ? trackDuration : 0
+}
+
 function scheduleProgressUIUpdate() {
   if (renderRuntime.progressUserSeeking) {
     return
   }
 
   const currentSecond = Number.isFinite(refs.audio.currentTime) ? Math.floor(refs.audio.currentTime) : 0
-  const totalSecond = Number.isFinite(refs.audio.duration) ? Math.floor(refs.audio.duration) : 0
+  const totalSecond = Math.floor(getProgressDurationSeconds())
   if (
     currentSecond === renderRuntime.progressUiLastSecond
     && totalSecond === renderRuntime.progressUiLastTotalSecond
@@ -14457,11 +15099,16 @@ function scheduleProgressUIUpdate() {
 }
 
 function updateProgressUI({ force = false } = {}) {
-  const current = Number.isFinite(refs.audio.currentTime) ? refs.audio.currentTime : 0
-  const total = Number.isFinite(refs.audio.duration) ? refs.audio.duration : 0
+  const pending = Number.isFinite(renderRuntime.pendingSeekSeconds)
+    ? renderRuntime.pendingSeekSeconds
+    : null
+  const current = pending !== null
+    ? pending
+    : (Number.isFinite(refs.audio.currentTime) ? refs.audio.currentTime : 0)
+  const total = getProgressDurationSeconds()
   refs.currentTime.textContent = formatTime(current)
   refs.totalTime.textContent = formatTime(total)
-  if (force || !renderRuntime.progressUserSeeking) {
+  if (pending === null && (force || !renderRuntime.progressUserSeeking)) {
     refs.progressRange.value = total > 0 ? String(Math.round((current / total) * 1000)) : '0'
   }
 }
@@ -14833,7 +15480,7 @@ function renderQuickAddTrackList(quickAddState) {
     const title = track.name || '\u672a\u547d\u540d'
     const meta = formatQuickAddTrackMeta(track)
     const cover = track.albumCoverUrl
-      ? `<img class="quick-add-track-cover" src="${escapeHtml(track.albumCoverUrl)}" alt="">`
+      ? `<img class="quick-add-track-cover" loading="lazy" decoding="async" src="${escapeHtml(optimizeCoverUrl(track.albumCoverUrl, 96))}" alt="">`
       : '<div class="quick-add-track-cover quick-add-track-cover--empty"></div>'
     return `
       <button class="quick-add-track${selected ? ' is-selected' : ''}${index === 0 ? ' is-best' : ''}" type="button" data-quick-add-track-id="${track.id}">

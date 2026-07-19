@@ -7,6 +7,12 @@ function bind(channel, callback) {
 }
 
 contextBridge.exposeInMainWorld('bridge', {
+  getRemoteControlInfo: () => ipcRenderer.invoke('getRemoteControlInfo'),
+  rotateRemoteControlToken: () => ipcRenderer.invoke('rotateRemoteControlToken'),
+  stopRemoteControl: () => ipcRenderer.invoke('stopRemoteControl'),
+  publishRemoteControlState: (payload) => ipcRenderer.send('publishRemoteControlState', payload),
+  onRemoteControlCommand: (callback) => bind('remote-control-command', callback),
+  onRemoteControlStatus: (callback) => bind('remote-control-status', callback),
   openExternalUrl: (url) => ipcRenderer.invoke('openExternalUrl', url),
   getPreferences: () => ipcRenderer.invoke('getPreferences'),
   savePreferences: (preferences) => ipcRenderer.invoke('savePreferences', preferences),

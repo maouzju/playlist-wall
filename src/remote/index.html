@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f4f5f6">
+  <title>歌单墙 - 手机遥控</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div id="pairing-error" class="pairing-error hidden" role="alert">
+    <div class="pairing-error__mark" aria-hidden="true">!</div>
+    <h1>配对链接已失效</h1>
+    <p>请在电脑端重新打开手机遥控二维码。</p>
+  </div>
+
+  <div id="remote-app" class="remote-app">
+    <header class="app-header">
+      <div class="brand-lockup">
+        <div class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></div>
+        <div>
+          <h1>歌单墙</h1>
+          <div id="account-name" class="account-name">手机遥控</div>
+        </div>
+      </div>
+      <div id="connection-status" class="connection-status" data-state="connecting" role="status">
+        <span class="connection-dot" aria-hidden="true"></span>
+        <span id="connection-label">连接中</span>
+      </div>
+    </header>
+
+    <main class="main-content">
+      <section id="library-view" class="view-panel">
+        <div class="library-tools">
+          <label class="search-field" for="playlist-search">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"></circle><path d="m16 16 4 4"></path></svg>
+            <input id="playlist-search" type="search" placeholder="搜索歌单" autocomplete="off">
+          </label>
+          <div id="category-filter" class="category-filter" role="tablist" aria-label="歌单分类"></div>
+        </div>
+        <div class="section-heading">
+          <h2>歌单</h2>
+          <span id="playlist-count">0</span>
+        </div>
+        <div id="library-status" class="empty-state">正在读取歌单...</div>
+        <div id="playlist-list" class="playlist-list"></div>
+      </section>
+
+      <section id="playlist-view" class="view-panel hidden">
+        <div class="detail-toolbar">
+          <button id="playlist-back" class="icon-button" type="button" aria-label="返回歌单" title="返回歌单">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5-7 7 7 7"></path></svg>
+          </button>
+          <span>歌单</span>
+          <span id="playlist-track-count" class="detail-toolbar__count"></span>
+        </div>
+        <div class="playlist-hero">
+          <div class="playlist-hero__cover artwork-frame">
+            <img id="playlist-cover" alt="">
+            <span id="playlist-cover-fallback" class="artwork-fallback">歌</span>
+          </div>
+          <div class="playlist-hero__copy">
+            <h2 id="playlist-title">歌单</h2>
+            <div id="playlist-meta" class="playlist-meta"></div>
+            <button id="playlist-play" class="command-button command-button--primary" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path class="fill" d="m8 5 11 7-11 7z"></path></svg>
+              <span>播放</span>
+            </button>
+          </div>
+        </div>
+        <div id="playlist-loading" class="empty-state hidden">正在读取歌曲...</div>
+        <div id="track-list" class="track-list"></div>
+      </section>
+
+      <section id="queue-view" class="view-panel hidden">
+        <div class="section-heading queue-heading">
+          <div>
+            <h2>播放队列</h2>
+            <span id="queue-context" class="queue-context"></span>
+          </div>
+          <span id="queue-count">0</span>
+        </div>
+        <div id="queue-empty" class="empty-state">队列为空</div>
+        <div id="queue-list" class="track-list"></div>
+      </section>
+    </main>
+
+    <section id="mini-player" class="mini-player is-empty" aria-label="当前播放">
+      <button id="mini-player-open" class="mini-player__track" type="button" aria-label="打开播放器">
+        <span class="mini-cover artwork-frame">
+          <img id="mini-cover" alt="">
+          <span id="mini-cover-fallback" class="artwork-fallback">音</span>
+        </span>
+        <span class="mini-player__copy">
+          <strong id="mini-title">还没开始播放</strong>
+          <span id="mini-meta">选择一首歌</span>
+        </span>
+      </button>
+      <div class="mini-player__controls">
+        <button class="icon-button" type="button" data-command="previous" aria-label="上一首" title="上一首">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path class="fill" d="M6 5h2v14H6zm3 7 10-7v14z"></path></svg>
+        </button>
+        <button id="mini-play" class="icon-button icon-button--play" type="button" data-command="toggle-playback" aria-label="播放" title="播放">
+          <svg class="icon-play" viewBox="0 0 24 24" aria-hidden="true"><path class="fill" d="m8 5 11 7-11 7z"></path></svg>
+          <svg class="icon-pause" viewBox="0 0 24 24" aria-hidden="true"><path class="fill" d="M7 5h4v14H7zm6 0h4v14h-4z"></path></svg>
+        </button>
+        <button class="icon-button" type="button" data-command="next" aria-label="下一首" title="下一首">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path class="fill" d="m5 5 10 7-10 7zm11 0h2v14h-2z"></path></svg>
+        </button>
+      </div>
+      <div id="mini-progress" class="mini-progress"></div>
+    </section>
+
+    <nav class="bottom-nav" aria-label="主导航">
+      <button class="bottom-nav__item is-active" type="button" data-view="library" aria-current="page">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14v4H5zM5 11h14v4H5zM5 18h14v2H5z"></path></svg>
+        <span>歌单</span>
+      </button>
+      <button class="bottom-nav__item" type="button" data-view="queue">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h11M4 11h11M4 16h7"></path><path class="fill" d="m15 14 6 4-6 4z"></path></svg>
+        <span>队列</span>
+      </button>
+    </nav>
+  </div>
+
+  <div id="player-backdrop" class="player-backdrop hidden"></div>
+  <section id="player-sheet" class="player-sheet hidden" role="dialog" aria-modal="true" aria-labelledby="player-title">
+    <header class="player-sheet__header">
+      <span>正在播放</span>
+      <button id="player-close" class="icon-button" type="button" aria-label="关闭播放器" title="关闭播放器">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
+      </button>
+    </header>
+    <div class="player-art artwork-frame">
+      <img id="player-cover" alt="">
+      <span id="player-cover-fallback" class="artwork-fallback">音</span>
+    </div>
+    <div class="player-copy">
+      <h2 id="player-title">还没开始播放</h2>
+      <div id="player-meta">选择一首歌</div>
+    </div>
+    <div class="progress-control">
+      <input id="player-progress" type="range" min="0" max="1000" value="0" aria-label="播放进度">
+      <div class="progress-times"><span id="player-current-time">0:00</span><span id="player-total-time">0:00</span></div>
+    </div>
+    <div class="player-controls">
+      <button id="shuffle-button" class="icon-button icon-button--mode" type="button" aria-label="随机播放" title="随机播放">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h3c4 0 5 10 10 10h3M17 4l3 3-3 3M4 17h3c1.5 0 2.6-1.4 3.6-3M14 8.6C15 7.6 16 7 17 7h3M17 14l3 3-3 3"></path></svg>
+      </button>
+      <button class="icon-button icon-button--large" type="button" data-command="previous" aria-label="上一首" title="上一首">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path class="fill" d="M6 5h2v14H6zm3 7 10-7v14z"></path></svg>
+      </button>
+      <button id="sheet-play" class="icon-button icon-button--primary" type="button" data-command="toggle-playback" aria-label="播放" title="播放">
+        <svg class="icon-play" viewBox="0 0 24 24" aria-hidden="true"><path class="fill" d="m8 5 11 7-11 7z"></path></svg>
+        <svg class="icon-pause" viewBox="0 0 24 24" aria-hidden="true"><path class="fill" d="M7 5h4v14H7zm6 0h4v14h-4z"></path></svg>
+      </button>
+      <button class="icon-button icon-button--large" type="button" data-command="next" aria-label="下一首" title="下一首">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path class="fill" d="m5 5 10 7-10 7zm11 0h2v14h-2z"></path></svg>
+      </button>
+      <button id="repeat-button" class="icon-button icon-button--mode" type="button" aria-label="列表循环" title="列表循环">
+        <svg class="repeat-all-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 3l3 3-3 3M4 11V9a3 3 0 0 1 3-3h13M7 21l-3-3 3-3M20 13v2a3 3 0 0 1-3 3H4"></path></svg>
+        <svg class="repeat-one-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 3l3 3-3 3M4 11V9a3 3 0 0 1 3-3h13M7 21l-3-3 3-3M20 13v2a3 3 0 0 1-3 3H4"></path><path d="M12 10v5M10.5 11.5 12 10l1.5 1.5"></path></svg>
+        <svg class="repeat-off-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m4 4 16 16M17 3l3 3-2 2M4 11V9a3 3 0 0 1 .8-2M7 21l-3-3 3-3M20 13v2a3 3 0 0 1-.8 2M9 6h11M4 18h11"></path></svg>
+      </button>
+    </div>
+    <label class="volume-control" for="player-volume">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path class="fill" d="M4 9h4l5-4v14l-5-4H4z"></path><path d="M16 9a4 4 0 0 1 0 6M18.5 6.5a8 8 0 0 1 0 11"></path></svg>
+      <input id="player-volume" type="range" min="0" max="100" value="78" aria-label="音量">
+      <output id="player-volume-value" for="player-volume">78%</output>
+    </label>
+  </section>
+
+  <div id="toast" class="toast hidden" role="status"></div>
+  <script src="app.js"></script>
+</body>
+</html>

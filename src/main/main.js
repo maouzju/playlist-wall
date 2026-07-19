@@ -16,6 +16,7 @@ const { getCacheDirectoryInfo } = require('./cache-directory')
 const { createAppUpdater } = require('./app-updater')
 const { getPlaybackStats, incrementLocalPlayCount, writeCloudPlayCounts } = require('./playback-store')
 const { readPreferences, writePreferences } = require('./preferences-store')
+const { createRemoteControlServer } = require('./remote-control-server')
 const { clearSession, getUserDataFilePath, readSession, writeSession } = require('./session-store')
 const {
   getPlaylistSnapshotDirectoryInfo,
@@ -89,6 +90,7 @@ let windowStateSaveTimer = null
 let displayTopologyListenersRegistered = false
 let volumeAssistWheelListener = null
 let volumeAssistWheelListenerRestartTimer = null
+let remoteControlServer = null
 const appUpdater = createAppUpdater({
   app,
   owner: 'maouzju',
@@ -565,6 +567,30 @@ function getCacheDirectoryDetails() {
     execPath: process.execPath,
     cwd: process.cwd(),
   })
+}
+
+function notifyRemoteControlStatus(status) {
+  send('remote-control-status', status)
+}
+
+function ensureRemoteControlServer() {
+  if (remoteControlServer) {
+    return remoteControlServer
+  }
+
+  remoteControlServer = createRemoteControlServer({
+    staticDirectory: path.join(__dirname, '../remote'),
+    onCommand: async (command) => {
+      if (!win || win.isDestroyed() || win.webContents.isDestroyed()) {
+        return { ok: false, statusCode: 503, error: '\u684c\u9762\u64ad\u653e\u5668\u5c1a\u672a\u5c31\u7eea' }
+      }
+      win.webContents.send('remote-control-command', command)
+      return { ok: true }
+    },
+    onStatusChange: notifyRemoteControlStatus,
+  })
+
+  return remoteControlServer
 }
 
 function getPlaylistSnapshotDetails() {
@@ -1942,6 +1968,45 @@ async function buildLibraryRefreshPayload() {
 }
 
 function registerIpc() {
+  ipcMain.handle('getRemoteControlInfo', async () => {
+    try {
+      return await ensureRemoteControlServer().start()
+    } catch (error) {
+      console.error('failed to start remote control server', error)
+      return { ok: false, error: error.message || String(error) }
+    }
+  })
+
+  ipcMain.handle('rotateRemoteControlToken', async () => {
+    try {
+      const server = ensureRemoteControlServer()
+      await server.start()
+      return await server.rotateToken()
+    } catch (error) {
+      console.error('failed to rotate remote control token', error)
+      return { ok: false, error: error.message || String(error) }
+    }
+  })
+
+  ipcMain.handle('stopRemoteControl', async () => {
+    try {
+      if (remoteControlServer) {
+        await remoteControlServer.stop()
+      }
+      return { ok: true, running: false, clientCount: 0 }
+    } catch (error) {
+      console.error('failed to stop remote control server', error)
+      return { ok: false, error: error.message || String(error) }
+    }
+  })
+
+  ipcMain.on('publishRemoteControlState', (_event, payload = {}) => {
+    if (!remoteControlServer || !payload || typeof payload !== 'object') {
+      return
+    }
+    remoteControlServer.updateState(String(payload.channel || ''), payload.state)
+  })
+
   ipcMain.handle('getPreferences', async () => {
     try {
       return {
@@ -2518,7 +2583,8 @@ function registerIpc() {
   })
 
   ipcMain.handle('commitPlaylistTrackMove', async (_event, payload) => {
-    let targetTrackAdded = false
+    const addedTargetTrackIds = []
+    const removedSourceTrackIds = []
 
     try {
       if (!svc) {
@@ -2547,12 +2613,19 @@ function registerIpc() {
         return { ok: true }
       }
 
-      await svc.addTrackToPlaylist(targetPlaylistId, trackIds)
-      targetTrackAdded = true
+      // 网易云的批量歌单变更接口在部分账号/歌曲组合下只会实际处理第一首。
+      // 逐首提交，确保右键多选移动不会出现界面移动多首、服务器只移动一首。
+      for (const movedTrackId of trackIds) {
+        await svc.addTrackToPlaylist(targetPlaylistId, movedTrackId)
+        addedTargetTrackIds.push(movedTrackId)
+      }
       await svc.updatePlaylistTrackOrder(targetPlaylistId, targetTracks.map((track) => track.id))
 
       if (!keepSource) {
-        await svc.removeTrackFromPlaylist(sourcePlaylistId, trackIds)
+        for (const movedTrackId of trackIds) {
+          await svc.removeTrackFromPlaylist(sourcePlaylistId, movedTrackId)
+          removedSourceTrackIds.push(movedTrackId)
+        }
       }
 
       replacePlaylistTracksInCache(targetPlaylistId, targetTracks)
@@ -2572,19 +2645,35 @@ function registerIpc() {
       const trackIds = normalizeTrackIds(payload?.trackIds || payload?.tracks?.map((track) => track?.id), trackId)
 
       if (
-        targetTrackAdded
+        addedTargetTrackIds.length
         && sourcePlaylistId > 0
         && targetPlaylistId > 0
         && sourcePlaylistId !== targetPlaylistId
-        && trackIds.length
       ) {
+        if (removedSourceTrackIds.length) {
+          try {
+            for (const movedTrackId of removedSourceTrackIds) {
+              await svc.addTrackToPlaylist(sourcePlaylistId, movedTrackId)
+            }
+          } catch (rollbackError) {
+            console.warn('failed to restore source playlist after move error', {
+              sourcePlaylistId,
+              targetPlaylistId,
+              trackIds: removedSourceTrackIds,
+              rollbackError,
+            })
+          }
+        }
+
         try {
-          await svc.removeTrackFromPlaylist(targetPlaylistId, trackIds)
+          for (const movedTrackId of addedTargetTrackIds) {
+            await svc.removeTrackFromPlaylist(targetPlaylistId, movedTrackId)
+          }
         } catch (rollbackError) {
           console.warn('failed to rollback playlist move after error', {
             sourcePlaylistId,
             targetPlaylistId,
-            trackIds,
+            trackIds: addedTargetTrackIds,
             rollbackError,
           })
         }
@@ -2901,6 +2990,9 @@ app.whenReady().then(() => {
 
 app.on('before-quit', (event) => {
   stopVolumeAssistWheelListener()
+  if (remoteControlServer) {
+    void remoteControlServer.stop()
+  }
   if (flushingPendingSubscribedPlaylistRemovals || pendingSubscribedPlaylistRemovals.size === 0) {
     return
   }

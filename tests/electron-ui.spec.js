@@ -2470,6 +2470,36 @@ test('selected subscribed tracks can be added together via context menu', async 
   await expect(targetCard.locator('.track-row[data-track-id="201002"]')).toHaveCount(1)
 })
 
+test('selected owned tracks move together via context menu', async ({ page }) => {
+  await waitForWall(page)
+
+  const sourceCard = page.locator('.playlist-card[data-playlist-id="102"]')
+  const targetCard = page.locator('.playlist-card[data-playlist-id="103"]')
+  const row1 = sourceCard.locator('.track-row[data-track-id="102001"]')
+  const row2 = sourceCard.locator('.track-row[data-track-id="102002"]')
+
+  await row1.click({ modifiers: ['Control'] })
+  await row2.click({ modifiers: ['Control'] })
+  await expect(sourceCard.locator('.track-row.is-selected')).toHaveCount(2)
+
+  await row2.click({ button: 'right' })
+  await expect(page.locator('#context-menu')).toBeVisible()
+  await page.locator('#context-menu .context-menu-item--submenu-trigger').first().click()
+  const targetButton = page.locator(
+    '#context-menu [data-context-action="transfer-track"][data-target-playlist-id="103"]'
+  )
+  await targetButton.click()
+
+  await expect(sourceCard.locator('.track-row[data-track-id="102001"]')).toHaveCount(0)
+  await expect(sourceCard.locator('.track-row[data-track-id="102002"]')).toHaveCount(0)
+  await expect(targetCard.locator('.track-row[data-track-id="102001"]')).toHaveCount(1)
+  await expect(targetCard.locator('.track-row[data-track-id="102002"]')).toHaveCount(1)
+  await expect.poll(async () => page.evaluate(() => {
+    const payloads = window.__mockTrackMovePayloads || []
+    return payloads.at(-1)?.trackIds || []
+  })).toEqual([102001, 102002])
+})
+
 test('context menu transfers place tracks below matching artists in the target playlist', async ({ page }) => {
   await waitForWall(page)
 

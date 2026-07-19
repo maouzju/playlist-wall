@@ -961,6 +961,27 @@ button:focus-visible,
   gap: 8px;
 }
 
+.remote-control-pairing {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+}
+
+.remote-control-qr {
+  width: min(180px, 60vw);
+  aspect-ratio: 1;
+  display: block;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+#remote-control-address {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
 .settings-path-value {
   max-width: 100%;
   padding: 7px 10px;
@@ -3047,6 +3068,11 @@ input[type="range"]::-webkit-slider-thumb {
     right: calc(12px * var(--ui-scale));
     width: auto;
   }
+}
+
+#progress-range {
+  cursor: pointer;
+  touch-action: none;
 }
 
 /* ===== 歌曲评论 ===== */

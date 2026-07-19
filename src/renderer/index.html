@@ -450,6 +450,24 @@
         </div>
       </div>
 
+      <div class="settings-section-label">手机遥控</div>
+      <div class="settings-row settings-row--stack">
+        <div class="settings-copy">
+          <div class="settings-label">局域网遥控器</div>
+          <div class="settings-hint">手机与电脑连接同一局域网后，可扫码控制播放和浏览歌单。</div>
+        </div>
+        <div class="remote-control-pairing hidden" id="remote-control-pairing">
+          <img class="remote-control-qr" id="remote-control-qr" alt="手机遥控配对二维码">
+          <div class="settings-status" id="remote-control-address"></div>
+        </div>
+        <div class="settings-inline-actions">
+          <button class="settings-action-btn settings-action-btn--primary" id="remote-control-start-btn" type="button">显示二维码</button>
+          <button class="settings-action-btn hidden" id="remote-control-refresh-btn" type="button">刷新配对码</button>
+          <button class="settings-action-btn settings-action-btn--danger hidden" id="remote-control-stop-btn" type="button">停止遥控</button>
+        </div>
+        <div class="settings-status" id="remote-control-status">尚未启动</div>
+      </div>
+
       <div class="settings-section-label">系统</div>
       <div class="settings-row settings-row--stack">
         <div class="settings-copy">

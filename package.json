@@ -1,6 +1,6 @@
 {
   "name": "playlist-wall",
-  "version": "0.23.6",
+  "version": "0.23.7",
   "description": "Unofficial NetEase Cloud Music desktop client with a searchable, draggable playlist wall / 非官方网易云音乐桌面客户端",
   "type": "commonjs",
   "main": "src/main/main.js",
@@ -28,7 +28,8 @@
     "dist:win": "npm run third-party:notices && electron-builder --win dir --x64 --publish never && node scripts/patch-win-unpacked-exe.js && node scripts/package-win-folder.js"
   },
   "dependencies": {
-    "NeteaseCloudMusicApi": "4.30.0"
+    "NeteaseCloudMusicApi": "4.30.0",
+    "qrcode": "^1.5.4"
   },
   "devDependencies": {
     "electron": "^33.4.11",
