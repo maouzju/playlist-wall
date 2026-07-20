@@ -25,6 +25,9 @@ const { spawnCli } = require('./cli-spawn')
 
 const MCP_SERVER_PATH = path.join(__dirname, 'netease-mcp-server.js')
 const MCP_SERVER_NAME = 'netease-music'
+const CODEX_SANDBOX_MODE = 'read-only'
+const CODEX_APPROVAL_POLICY = 'never'
+const CODEX_MCP_APPROVAL_MODE = 'approve'
 
 // sessionId -> { child, cancelled, tempFiles: string[] }
 const sessions = new Map()
@@ -88,6 +91,9 @@ function writeMcpConfigFile(provider, mcpEnv) {
       `[mcp_servers.${MCP_SERVER_NAME}]`,
       `command = ${JSON.stringify(nodePath)}`,
       `args = [${JSON.stringify(MCP_SERVER_PATH)}]`,
+      // 工具写权限已由应用设置和 MCP Server 双重过滤；Codex 子进程没有可交互的
+      // 审批界面，因此明确批准当前专用 Server 的已暴露工具，避免调用被静默取消。
+      `default_tools_approval_mode = ${JSON.stringify(CODEX_MCP_APPROVAL_MODE)}`,
       '',
       `[mcp_servers.${MCP_SERVER_NAME}.env]`,
       envLines,
@@ -101,6 +107,7 @@ function writeMcpConfigFile(provider, mcpEnv) {
     configOverrides = [
       `${prefix}.command=${JSON.stringify(nodePath)}`,
       `${prefix}.args=[${JSON.stringify(MCP_SERVER_PATH)}]`,
+      `${prefix}.default_tools_approval_mode=${JSON.stringify(CODEX_MCP_APPROVAL_MODE)}`,
       ...Object.entries(serverEnv)
         .filter(([key]) => /^(NETEASE_|AI_|ELECTRON_RUN_AS_NODE)/.test(key))
         .map(([key, value]) => `${prefix}.env.${key}=${JSON.stringify(String(value))}`),
@@ -244,23 +251,83 @@ function parseCodexStreamLine(line, onEvent, acc) {
   } catch {
     return
   }
-  // Codex 事件形态较多，做宽松匹配。
-  const t = msg.type || msg.msg?.type || ''
-  if (/agent_message|assistant|message/.test(t)) {
-    const text = msg.text || msg.message || msg.msg?.message || msg.delta || ''
-    if (text) {
-      acc.text += String(text)
-      onEvent({ type: 'token', text: String(text) })
+  const emitText = (value) => {
+    const text = typeof value === 'string' ? value : ''
+    if (!text) {
+      return
     }
-  } else if (/tool|function|mcp/.test(t)) {
-    const name = msg.name || msg.tool || msg.msg?.name || ''
-    if (name) {
-      onEvent({
-        type: 'tool',
-        name: String(name).replace(/^mcp__[^_]+__/, ''),
-        input: msg.arguments || msg.input || {},
+    acc.text += text
+    onEvent({ type: 'token', text })
+  }
+  const normalizeToolInput = (value) => {
+    if (value && typeof value === 'object') {
+      return value
+    }
+    if (typeof value === 'string' && value.trim()) {
+      try {
+        const parsed = JSON.parse(value)
+        return parsed && typeof parsed === 'object' ? parsed : {}
+      } catch {
+        return {}
+      }
+    }
+    return {}
+  }
+  const emitTool = ({ id = '', name = '', input = {}, output } = {}) => {
+    if (!name) {
+      return
+    }
+    if (!acc.codexToolIds) {
+      acc.codexToolIds = new Set()
+    }
+    const toolId = String(id || '')
+    if (toolId && acc.codexToolIds.has(toolId)) {
+      return
+    }
+    if (toolId) {
+      acc.codexToolIds.add(toolId)
+    }
+    const event = {
+      type: 'tool',
+      name: String(name).replace(/^mcp__.+__/, ''),
+      input: normalizeToolInput(input),
+    }
+    if (output !== undefined) {
+      event.output = output
+    }
+    onEvent(event)
+  }
+
+  // Codex 0.14x 的 JSONL 形态：外层是 item.started / item.completed，
+  // 具体类型在 item.type 中。旧版则可能直接把事件类型放在外层，二者都兼容。
+  const item = msg.item || msg.msg?.item
+  if (item && typeof item === 'object') {
+    const itemType = String(item.type || '')
+    if (/agent_message|assistant|message/.test(itemType)) {
+      emitText(item.text || item.message || item.delta || '')
+      return
+    }
+    if (/tool|function|mcp/.test(itemType)) {
+      emitTool({
+        id: item.id || item.call_id,
+        name: item.tool || item.name,
+        input: item.arguments || item.input,
+        output: item.result,
       })
+      return
     }
+  }
+
+  const t = String(msg.type || msg.msg?.type || '')
+  if (/agent_message|assistant|message/.test(t)) {
+    emitText(msg.text || msg.message || msg.msg?.message || msg.delta || '')
+  } else if (/tool|function|mcp/.test(t)) {
+    emitTool({
+      id: msg.id || msg.call_id || msg.msg?.id,
+      name: msg.name || msg.tool || msg.msg?.name,
+      input: msg.arguments || msg.input || msg.msg?.arguments,
+      output: msg.output || msg.result,
+    })
   }
 }
 
@@ -271,7 +338,15 @@ function buildCliInvocation({ provider, cliPath, model, configPath, configOverri
       'exec',
       '--json',
       '--skip-git-repo-check',
-      '--dangerously-bypass-approvals-and-sandbox',
+      // 歌单助手只通过 MCP 访问网易云，不需要让 Codex 任意改写本机文件。
+      // 不再使用 --dangerously-bypass-approvals-and-sandbox：该参数会强制
+      // danger-full-access，在启用了 requirements.toml / 企业权限策略的电脑上
+      // 会被 Codex 直接拒绝。保留 never 是因为这是隐藏的非交互子进程；如果使用
+      // on-request，MCP 调用会等待一个应用内无法显示的 Codex 审批框并被取消。
+      '--sandbox',
+      CODEX_SANDBOX_MODE,
+      '-c',
+      `approval_policy=${JSON.stringify(CODEX_APPROVAL_POLICY)}`,
     ]
     for (const override of configOverrides) {
       args.push('-c', override)
@@ -461,4 +536,5 @@ module.exports = {
   writeMcpConfigFile,
   buildPromptText,
   buildPlaylistAssignmentPrompt,
+  parseCodexStreamLine,
 }

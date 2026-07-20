@@ -5,6 +5,7 @@ const fs = require('node:fs')
 const {
   buildCliInvocation,
   buildPromptText,
+  parseCodexStreamLine,
   writeMcpConfigFile,
 } = require('../src/main/ai/agent-runtime')
 
@@ -50,8 +51,61 @@ test('Codex MCP 配置通过具体 -c 项传入，而不是错误的 config_file
       invocation.args.some((arg) => arg === 'mcp_servers.netease-music.env.NETEASE_COOKIE="cookie value"'),
       true
     )
-    assert.equal(invocation.args.filter((arg) => arg === '-c').length, mcp.configOverrides.length)
+    assert.equal(
+      invocation.args.includes('mcp_servers.netease-music.default_tools_approval_mode="approve"'),
+      true
+    )
+    assert.equal(invocation.args.includes('--dangerously-bypass-approvals-and-sandbox'), false)
+    assert.deepEqual(
+      invocation.args.slice(invocation.args.indexOf('--sandbox'), invocation.args.indexOf('--sandbox') + 2),
+      ['--sandbox', 'read-only']
+    )
+    assert.equal(invocation.args.includes('approval_policy="never"'), true)
+    assert.equal(invocation.args.filter((arg) => arg === '-c').length, mcp.configOverrides.length + 1)
   } finally {
     fs.rmSync(mcp.dir, { recursive: true, force: true })
   }
+})
+
+test('Codex 0.14x JSONL 可以提取助手回复和 MCP 工具调用', () => {
+  const events = []
+  const acc = { text: '' }
+
+  parseCodexStreamLine(JSON.stringify({
+    type: 'item.started',
+    item: {
+      id: 'tool-1',
+      type: 'mcp_tool_call',
+      server: 'netease-music',
+      tool: 'list_my_playlists',
+      arguments: {},
+      status: 'in_progress',
+    },
+  }), (event) => events.push(event), acc)
+  parseCodexStreamLine(JSON.stringify({
+    type: 'item.completed',
+    item: {
+      id: 'tool-1',
+      type: 'mcp_tool_call',
+      server: 'netease-music',
+      tool: 'list_my_playlists',
+      arguments: {},
+      result: { content: [{ type: 'text', text: '[]' }] },
+      status: 'completed',
+    },
+  }), (event) => events.push(event), acc)
+  parseCodexStreamLine(JSON.stringify({
+    type: 'item.completed',
+    item: {
+      id: 'message-1',
+      type: 'agent_message',
+      text: '歌单读取完成。',
+    },
+  }), (event) => events.push(event), acc)
+
+  assert.deepEqual(events, [
+    { type: 'tool', name: 'list_my_playlists', input: {} },
+    { type: 'token', text: '歌单读取完成。' },
+  ])
+  assert.equal(acc.text, '歌单读取完成。')
 })
