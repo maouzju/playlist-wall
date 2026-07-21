@@ -61,6 +61,7 @@ test('Codex MCP 配置通过具体 -c 项传入，而不是错误的 config_file
       ['--sandbox', 'read-only']
     )
     assert.equal(invocation.args.includes('approval_policy="never"'), true)
+    assert.equal(invocation.args.at(-1), '-')
     assert.equal(invocation.args.filter((arg) => arg === '-c').length, mcp.configOverrides.length + 1)
   } finally {
     fs.rmSync(mcp.dir, { recursive: true, force: true })
@@ -108,4 +109,27 @@ test('Codex 0.14x JSONL 可以提取助手回复和 MCP 工具调用', () => {
     { type: 'token', text: '歌单读取完成。' },
   ])
   assert.equal(acc.text, '歌单读取完成。')
+})
+
+test('Codex JSONL 失败事件会保留真实错误原因', () => {
+  const acc = { text: '' }
+
+  parseCodexStreamLine(JSON.stringify({
+    type: 'turn.failed',
+    error: { message: '模型请求额度不足' },
+  }), () => {}, acc)
+
+  assert.equal(acc.error, '模型请求额度不足')
+})
+
+test('无需 MCP 的 Claude 任务不会传入空配置路径', () => {
+  const invocation = buildCliInvocation({
+    provider: 'claude',
+    cliPath: 'claude',
+    model: '',
+    configPath: '',
+  })
+
+  assert.equal(invocation.args.includes('--mcp-config'), false)
+  assert.equal(invocation.args.includes('--strict-mcp-config'), false)
 })

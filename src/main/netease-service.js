@@ -621,6 +621,48 @@ function normalizeSongCommentReference(reference = {}) {
   }
 }
 
+function normalizeSongCommentLocation(ipLocation) {
+  const seen = new Set()
+  const parts = []
+  const preferredKeys = [
+    'location',
+    'displayName',
+    'name',
+    'label',
+    'text',
+    'zh-CN',
+    'zhCN',
+    'zh',
+    'cn',
+    'country',
+    'province',
+    'city',
+    'district',
+  ]
+
+  const append = (value, depth = 0) => {
+    if (typeof value === 'string') {
+      const text = value.trim()
+      if (text && text !== '[object Object]' && !seen.has(text)) {
+        seen.add(text)
+        parts.push(text)
+      }
+      return
+    }
+    if (!value || typeof value !== 'object' || depth >= 3) {
+      return
+    }
+    if (Array.isArray(value)) {
+      value.forEach((item) => append(item, depth + 1))
+      return
+    }
+    preferredKeys.forEach((key) => append(value[key], depth + 1))
+  }
+
+  append(ipLocation)
+  return parts.join(' ')
+}
+
 function normalizeSongComment(comment = {}) {
   const floor = comment?.showFloorComment && typeof comment.showFloorComment === 'object'
     ? comment.showFloorComment
@@ -638,7 +680,7 @@ function normalizeSongComment(comment = {}) {
       0,
       Math.trunc(Number(floor?.replyCount || floor?.showReplyCount || comment?.replyCount || 0))
     ),
-    ipLocation: String(comment?.ipLocation?.location || comment?.ipLocation || '').trim(),
+    ipLocation: normalizeSongCommentLocation(comment?.ipLocation),
   }
 }
 

@@ -13329,7 +13329,8 @@ function renderSongComment(comment) {
     ? `<div class="comment-replies">${replyState.comments.map((reply) => renderSongCommentReply(reply, commentId)).join('')}</div>`
     : ''
   const timeText = formatSongCommentTime(comment)
-  const locationText = comment?.ipLocation ? ` · ${escapeHtml(comment.ipLocation)}` : ''
+  const ipLocation = typeof comment?.ipLocation === 'string' ? comment.ipLocation.trim() : ''
+  const locationText = ipLocation ? ` · ${escapeHtml(ipLocation)}` : ''
   const likePending = state.comments.pendingLikes.has(commentId)
   return `
     <article class="comment-item" data-comment-id="${commentId}">
@@ -13356,13 +13357,14 @@ function renderSongCommentReply(reply, rootCommentId) {
   const nickname = reply?.user?.nickname || '网易云用户'
   const reference = (reply?.beReplied || [])[0]
   const likePending = state.comments.pendingLikes.has(commentId)
+  const ipLocation = typeof reply?.ipLocation === 'string' ? reply.ipLocation.trim() : ''
   return `
     <div class="comment-reply-item" data-comment-id="${commentId}">
       <span class="comment-reply-author">${escapeHtml(nickname)}</span>：
       ${reference ? `<span class="comment-reference-inline">回复 @${escapeHtml(reference?.user?.nickname || '网易云用户')}：</span>` : ''}
       <span>${escapeHtml(reply?.content || '')}</span>
       <div class="comment-reply-meta">
-        ${escapeHtml(formatSongCommentTime(reply))}${reply?.ipLocation ? ` · ${escapeHtml(reply.ipLocation)}` : ''}
+        ${escapeHtml(formatSongCommentTime(reply))}${ipLocation ? ` · ${escapeHtml(ipLocation)}` : ''}
         <button class="comment-action" type="button" data-comment-action="reply" data-comment-id="${commentId}" data-comment-root-id="${rootCommentId}">回复</button>
         <button class="comment-action${reply?.liked ? ' is-active' : ''}" type="button" data-comment-action="like" data-comment-id="${commentId}" ${likePending ? 'disabled' : ''}>${reply?.liked ? '♥' : '♡'} ${formatNumber(reply?.likedCount || 0)}</button>
       </div>

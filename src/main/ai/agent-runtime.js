@@ -319,6 +319,17 @@ function parseCodexStreamLine(line, onEvent, acc) {
   }
 
   const t = String(msg.type || msg.msg?.type || '')
+  if (/error|failed/.test(t)) {
+    const detail = msg.error?.message
+      || msg.msg?.error?.message
+      || msg.message
+      || msg.msg?.message
+      || (typeof msg.error === 'string' ? msg.error : '')
+    if (detail) {
+      acc.error = String(detail)
+    }
+    return
+  }
   if (/agent_message|assistant|message/.test(t)) {
     emitText(msg.text || msg.message || msg.msg?.message || msg.delta || '')
   } else if (/tool|function|mcp/.test(t)) {
@@ -354,7 +365,9 @@ function buildCliInvocation({ provider, cliPath, model, configPath, configOverri
     if (model) {
       args.push('-m', model)
     }
-    // 提示词从 stdin 传入（避免命令行长度限制与转义问题）。
+    // 显式用 “-” 要求从 stdin 读取，避免不同 Codex CLI 版本把空位置参数
+    // 误判成子命令或交互输入。
+    args.push('-')
     return { command, args, configArg: configPath, useConfigFile: true }
   }
 
@@ -365,14 +378,18 @@ function buildCliInvocation({ provider, cliPath, model, configPath, configOverri
     '--output-format',
     'stream-json',
     '--verbose',
-    '--mcp-config',
-    configPath,
-    '--strict-mcp-config',
-    '--allowedTools',
-    `mcp__${MCP_SERVER_NAME}`,
     '--permission-mode',
     'bypassPermissions',
   ]
+  if (configPath) {
+    args.push(
+      '--mcp-config',
+      configPath,
+      '--strict-mcp-config',
+      '--allowedTools',
+      `mcp__${MCP_SERVER_NAME}`
+    )
+  }
   if (model) {
     args.push('--model', model)
   }
@@ -400,13 +417,18 @@ async function startChat(sessionId, options = {}) {
     return
   }
 
-  let mcp
-  try {
-    const mcpEnv = buildMcpEnv(context, permissions)
-    mcp = writeMcpConfigFile(provider === 'codex' ? 'codex' : 'claude', mcpEnv)
-  } catch (error) {
-    onEvent({ type: 'error', message: `准备 MCP 配置失败：${error.message || String(error)}` })
-    return
+  // 歌单归属预分析只做本地 JSON 分类，不调用网易云工具。跳过 MCP 配置可避免
+  // 把较长的登录 Cookie 塞进 Windows 命令行，也减少无关启动项和敏感信息暴露。
+  const needsMcp = context?.task !== 'playlist-assignment-analysis'
+  let mcp = { dir: '', configPath: '', configOverrides: [] }
+  if (needsMcp) {
+    try {
+      const mcpEnv = buildMcpEnv(context, permissions)
+      mcp = writeMcpConfigFile(provider === 'codex' ? 'codex' : 'claude', mcpEnv)
+    } catch (error) {
+      onEvent({ type: 'error', message: `准备 MCP 配置失败：${error.message || String(error)}` })
+      return
+    }
   }
 
   const invocation = buildCliInvocation({
@@ -440,7 +462,7 @@ async function startChat(sessionId, options = {}) {
     }
   }, 5000)
 
-  const entry = { child, cancelled: false, tempFiles: [mcp.dir], heartbeat }
+  const entry = { child, cancelled: false, tempFiles: mcp.dir ? [mcp.dir] : [], heartbeat }
   sessions.set(key, entry)
 
   const acc = { text: '' }
@@ -486,10 +508,16 @@ async function startChat(sessionId, options = {}) {
       onEvent({ type: 'error', message: '已取消' })
       return
     }
-    if (code === 0 || acc.text) {
+    if (!acc.error && (code === 0 || acc.text)) {
       onEvent({ type: 'done', text: acc.text })
     } else {
-      const detail = stderrBuf.trim().split(/\r?\n/).slice(-3).join(' ') || `退出码 ${code}`
+      const stderrDetail = stderrBuf
+        .trim()
+        .split(/\r?\n/)
+        .filter((line) => !/^Reading prompt from stdin\.?\.?.*$/i.test(line.trim()))
+        .slice(-3)
+        .join(' ')
+      const detail = acc.error || stderrDetail || `退出码 ${code}`
       onEvent({ type: 'error', message: `AI 运行失败：${detail}` })
     }
   })
