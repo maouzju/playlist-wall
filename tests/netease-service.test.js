@@ -55,6 +55,27 @@ test('callApi treats timed out attempts as retryable', async () => {
   }
 })
 
+test('callApi stops immediately when its request is superseded', async () => {
+  const apiName = '__codex_abort_pending_request__'
+  const controller = new AbortController()
+  api[apiName] = () => new Promise(() => {})
+
+  try {
+    const startedAt = Date.now()
+    const pending = __testing.callApi(apiName, {}, {
+      timeoutMs: 1000,
+      maxAttempts: 1,
+      signal: controller.signal,
+    })
+    setTimeout(() => controller.abort(), 25)
+
+    await assert.rejects(pending, (error) => error?.name === 'AbortError')
+    assert.ok(Date.now() - startedAt < 500)
+  } finally {
+    delete api[apiName]
+  }
+})
+
 test('buildSongUrlLevelCandidates prefers the highest available levels by default', () => {
   assert.deepEqual(
     __testing.buildSongUrlLevelCandidates(),
@@ -100,6 +121,41 @@ test('getSongUrl falls back through the configured quality ladder until a playab
     )
     assert.equal(result.level, 'exhigh')
     assert.equal(result.url, 'https://example.com/mock-exhigh.mp3')
+  } finally {
+    api.song_url_v1 = original
+  }
+})
+
+test('getSongUrl switches to the alternate playback route after a primary timeout', async () => {
+  const original = api.song_url_v1
+  const calls = []
+
+  api.song_url_v1 = (params) => {
+    calls.push({ ...params })
+    if (params.crypto !== 'weapi') {
+      return new Promise(() => {})
+    }
+
+    return Promise.resolve({
+      body: {
+        data: [
+          {
+            url: 'https://example.com/mock-fallback.mp3',
+            time: 180000,
+          },
+        ],
+      },
+    })
+  }
+
+  try {
+    const service = new NeteaseService('mock-cookie')
+    const result = await service.getSongUrl(123456, { requestTimeoutMs: 50 })
+
+    assert.equal(calls.length, 2)
+    assert.equal(calls[0].crypto, undefined)
+    assert.equal(calls[1].crypto, 'weapi')
+    assert.equal(result.url, 'https://example.com/mock-fallback.mp3')
   } finally {
     api.song_url_v1 = original
   }
@@ -227,6 +283,34 @@ test('callApi does not retry 405 rate-limit responses', async () => {
     assert.equal(attempts, 1)
   } finally {
     delete api[apiName]
+  }
+})
+
+test('playlist track mutations batch multiple song ids into one request', async () => {
+  const original = api.playlist_tracks
+  const calls = []
+
+  api.playlist_tracks = (params) => {
+    calls.push({ ...params })
+    return Promise.resolve({ body: { code: 200 } })
+  }
+
+  try {
+    const service = new NeteaseService('mock-cookie')
+    await service.addTrackToPlaylist(3001, [101, 102, 101])
+    await service.removeTrackFromPlaylist(3002, [201, 202])
+
+    assert.equal(calls.length, 2)
+    assert.deepEqual(calls.map((call) => ({
+      op: call.op,
+      pid: call.pid,
+      tracks: call.tracks,
+    })), [
+      { op: 'add', pid: 3001, tracks: '101,102' },
+      { op: 'del', pid: 3002, tracks: '201,202' },
+    ])
+  } finally {
+    api.playlist_tracks = original
   }
 })
 
@@ -1044,6 +1128,19 @@ test('filters concert events to library artists before display', () => {
   })
 
   assert.deepEqual(filtered.map((event) => event.eventId), ['favorite-id', 'favorite-title'])
+})
+
+test('extracts showstart list data from minified nuxt payload with variable references', () => {
+  const html = '<script>window.__NUXT__=(function(a,b,c,Y,Z){return {layout:"default",data:[{listData:[{id:308312,title:"椅子乐团 十周年巡演",isExclusive:c,performers:"椅子乐团\\u002FEli\'s Ladder",showTime:"2026\\u002F10\\u002F16 20:00",siteName:Z,cityName:Y}],timeOption:[{id:a,name:"今天"}]}]}}(1,2,false,"深圳","CH8-LIVEHOUSE"));</script>'
+
+  const items = __testing.extractShowstartNuxtListData(html)
+
+  assert.equal(items.length, 1)
+  assert.equal(items[0].cityName, '深圳')
+  assert.equal(items[0].siteName, 'CH8-LIVEHOUSE')
+  const events = __testing.normalizeExternalTicketEvents(items, { id: 'showstart', name: '秀动', baseUrl: 'https://www.showstart.com' })
+  assert.deepEqual(events[0].artists, ['椅子乐团', "Eli's Ladder"])
+  assert.equal(__testing.filterConcertEventsByArtists(events, { artists: ["eli's ladder"] }).length, 1)
 })
 
 test('normalizes external ticket events and merges duplicates by event identity', () => {

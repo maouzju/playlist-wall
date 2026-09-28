@@ -24,11 +24,16 @@ const RECOMMENDATION_COUNT = 4
 const RECOMMENDATION_FETCH_COUNT = Math.max(RECOMMENDATION_COUNT * 3, 12)
 const RECOMMENDATION_CONCURRENCY = 2
 const QR_LOGIN_POLL_MS = 1400
-const LIBRARY_AUTO_REFRESH_INTERVAL_MS = 90 * 1000
-const LIBRARY_AUTO_REFRESH_MIN_INTERVAL_MS = 30 * 1000
+// 多实例/多窗口场景下，另一处创建歌单后需要尽快反映到当前窗口。
+// 原先 90 秒轮询会让用户误以为歌单没有同步；将轮询缩短到 15 秒，
+// 同时把最小间隔降到 5 秒，避免后台刷新请求堆积。
+const LIBRARY_AUTO_REFRESH_INTERVAL_MS = 15 * 1000
+const LIBRARY_AUTO_REFRESH_MIN_INTERVAL_MS = 5 * 1000
 const LIBRARY_AUTO_REFRESH_FORCE_REASONS = new Set(['manual', 'queued'])
 const PLAYLIST_UNDO_NOTICE_MS = 20000
 const PLAYLIST_DRAG_CLICK_SUPPRESS_MS = 280
+const TRACK_POINTER_DRAG_THRESHOLD_PX = 8
+const TRACK_POINTER_DRAG_CLICK_SUPPRESS_MS = 280
 const CONTEXT_MENU_SCROLL_GUARD_MS = 150
 const TRACK_FOCUS_FLASH_MS = 1800
 const PLAYLIST_FOCUS_FLASH_MS = 2400
@@ -365,6 +370,7 @@ const state = {
   shuffleOrderQueue: null,
   repeat: 'all',
   playToken: 0,
+  playIntentToken: 0,
   playRecord: null,
   lyrics: {
     windowOpen: false,
@@ -550,6 +556,9 @@ const renderRuntime = {
   dragState: null,
   dragSourceRow: null,
   dragIndicator: null,
+  trackPointerDragState: null,
+  trackPointerDragSuppressedKey: '',
+  trackPointerDragSuppressUntil: 0,
   playlistDragState: null,
   playlistDragSourceCard: null,
   playlistDragIndicator: null,
@@ -1341,6 +1350,11 @@ function createMockBridge() {
       }
     },
     searchSongs: async (query, options = {}) => {
+      if (window.__mockSearchSongsResult) {
+        return typeof window.__mockSearchSongsResult === 'function'
+          ? window.__mockSearchSongsResult(query, options)
+          : window.__mockSearchSongsResult
+      }
       const normalizedQuery = normalizeQuery(query)
       const limit = Math.max(1, Math.min(50, Number(options?.limit || QUICK_ADD_SEARCH_LIMIT) || QUICK_ADD_SEARCH_LIMIT))
       const tracks = basePlaylists
@@ -2990,8 +3004,12 @@ function bindEvents() {
   refs.wallColumns.addEventListener('dragover', handleWallDragOver)
   refs.wallColumns.addEventListener('drop', handleWallDrop)
   refs.wallColumns.addEventListener('dragend', handleWallDragEnd)
+  refs.wallColumns.addEventListener('pointerdown', handleTrackPointerDragStart)
   refs.wallColumns.addEventListener('pointerover', handleWallPointerOver)
   refs.wallColumns.addEventListener('pointerout', handleWallPointerOut)
+  window.addEventListener('pointermove', handleTrackPointerDragMove)
+  window.addEventListener('pointerup', handleTrackPointerDragEnd)
+  window.addEventListener('pointercancel', cancelTrackPointerDrag)
   refs.playlistUndoLayer.addEventListener('click', handlePlaylistUndoLayerClick)
   refs.contextMenu.addEventListener('click', handleContextMenuClick)
   refs.playBtn.addEventListener('click', togglePlayback)
@@ -3133,6 +3151,7 @@ function bindEvents() {
   window.addEventListener('blur', hideAlbumHoverPreview)
   window.addEventListener('blur', clearPlaylistDragState)
   window.addEventListener('blur', clearTrackDragState)
+  window.addEventListener('blur', cancelTrackPointerDrag)
   window.addEventListener('blur', clearVolumeAssistPressedKeys)
   window.addEventListener('blur', cancelFocusRefresh)
   window.addEventListener('blur', markWindowBackgrounded)
@@ -5461,6 +5480,11 @@ async function checkQrLoginStatus() {
 }
 
 function resetAppState() {
+  state.playIntentToken += 1
+  state.playToken += 1
+  refs.audio.pause()
+  refs.audio.removeAttribute('src')
+  refs.audio.load()
   stopLibraryAutoRefresh()
   stopAuthPolling()
   closeContextMenu()
@@ -8369,6 +8393,7 @@ function renderTrackRow(track, playlistId) {
       data-track-id="${track.id}"
       data-track-name="${escapeHtml(track.name)}"${albumCoverAttr}
       draggable="false"
+      data-track-sortable="${canDrag ? 'true' : 'false'}"
       aria-selected="${isSelected ? 'true' : 'false'}"
     >
       <span class="track-name" title="${escapeHtml(track.name)}">${tierMark}<span class="track-name-label">${escapeHtml(track.name)}</span></span>
@@ -9422,6 +9447,10 @@ function handleWallClick(event) {
   closeContextMenu()
   hideAlbumHoverPreview()
   const target = event.target instanceof Element ? event.target : null
+  const draggedTrackRow = target?.closest('.track-row[data-play-track]')
+  if (draggedTrackRow && consumeSuppressedTrackPointerDragClick(draggedTrackRow)) {
+    return
+  }
   const removePlaylistButton = target ? target.closest('[data-remove-subscribed-playlist]') : null
   if (removePlaylistButton) {
     void removeSubscribedPlaylistFromCard(
@@ -12020,30 +12049,14 @@ function handlePlaylistHeaderDragStart(event, handle) {
   }
 }
 
-function handleWallDragStart(event) {
-  const target = event.target instanceof Element ? event.target : null
-  const playlistHandle = target?.closest('[data-drag-playlist]')
-  if (playlistHandle) {
-    handlePlaylistHeaderDragStart(event, playlistHandle)
-    return
-  }
-
-  const trackDragHandle = target?.closest('[data-drag-track]')
-  const row = trackDragHandle?.closest('.track-row[data-play-track]')
-
-  if (!row) {
-    event.preventDefault()
-    return
-  }
-
-  const sourcePlaylistId = Number(row.getAttribute('data-playlist-id'))
-  const trackId = Number(row.getAttribute('data-track-id'))
+function startTrackDrag(row, dataTransfer = null) {
+  const sourcePlaylistId = Number(row?.getAttribute('data-playlist-id'))
+  const trackId = Number(row?.getAttribute('data-track-id'))
   const playlist = getPlaylistById(sourcePlaylistId)
   const trackIds = getDraggedTrackIdsForRow(sourcePlaylistId, trackId)
 
-  if (!playlist || !canMutatePlaylistOrder(playlist) || !trackIds.length) {
-    event.preventDefault()
-    return
+  if (!row || !playlist || !canMutatePlaylistOrder(playlist) || !trackIds.length) {
+    return false
   }
 
   clearTrackSelection()
@@ -12062,14 +12075,161 @@ function handleWallDragStart(event) {
     const rowTrackId = Number(trackRow.getAttribute('data-track-id'))
     trackRow.classList.toggle('is-dragging', draggedTrackIdSet.has(rowTrackId))
   })
-  row.addEventListener('dragend', scheduleTrackDragStateCleanup, { once: true })
   closeContextMenu()
   hideAlbumHoverPreview()
 
-  if (event.dataTransfer) {
-    event.dataTransfer.effectAllowed = isLikedPlaylist(playlist) ? 'copyMove' : 'move'
-    event.dataTransfer.setData('text/plain', `${sourcePlaylistId}:${trackIds.join(',')}`)
+  if (dataTransfer) {
+    dataTransfer.effectAllowed = isLikedPlaylist(playlist) ? 'copyMove' : 'move'
+    dataTransfer.setData('text/plain', `${sourcePlaylistId}:${trackIds.join(',')}`)
   }
+
+  return true
+}
+
+function handleTrackPointerDragStart(event) {
+  if (event.button !== 0 || event.isPrimary === false) {
+    return
+  }
+
+  const target = event.target instanceof Element ? event.target : null
+  if (!target || target.closest('[data-drag-track]')) {
+    return
+  }
+
+  const row = target.closest('.track-row[data-play-track][data-track-sortable="true"]')
+  if (!row) {
+    return
+  }
+
+  renderRuntime.trackPointerDragState = {
+    pointerId: event.pointerId,
+    row,
+    startX: event.clientX,
+    startY: event.clientY,
+    clientX: event.clientX,
+    clientY: event.clientY,
+    active: false,
+  }
+}
+
+function resolveTrackPointerDropTarget(pointerState) {
+  const target = document.elementFromPoint(pointerState.clientX, pointerState.clientY)
+  if (!(target instanceof Element)) {
+    return null
+  }
+
+  return resolveTrackDropTarget({
+    target,
+    clientY: pointerState.clientY,
+  })
+}
+
+function handleTrackPointerDragMove(event) {
+  const pointerState = renderRuntime.trackPointerDragState
+  if (!pointerState || pointerState.pointerId !== event.pointerId) {
+    return
+  }
+
+  pointerState.clientX = event.clientX
+  pointerState.clientY = event.clientY
+
+  if (!pointerState.active) {
+    const distance = Math.hypot(
+      event.clientX - pointerState.startX,
+      event.clientY - pointerState.startY
+    )
+    if (distance < TRACK_POINTER_DRAG_THRESHOLD_PX) {
+      return
+    }
+
+    if (!startTrackDrag(pointerState.row)) {
+      cancelTrackPointerDrag()
+      return
+    }
+    pointerState.active = true
+  }
+
+  event.preventDefault()
+  const dropTarget = resolveTrackPointerDropTarget(pointerState)
+  if (!dropTarget) {
+    clearDragIndicator()
+    return
+  }
+  setDragIndicator(dropTarget.indicator)
+}
+
+function suppressTrackPointerDragClick(row) {
+  const info = getTrackRowSelectionInfo(row)
+  renderRuntime.trackPointerDragSuppressedKey = info?.key || ''
+  renderRuntime.trackPointerDragSuppressUntil = window.performance.now() + TRACK_POINTER_DRAG_CLICK_SUPPRESS_MS
+}
+
+function consumeSuppressedTrackPointerDragClick(row) {
+  const info = getTrackRowSelectionInfo(row)
+  if (
+    !info
+    || info.key !== renderRuntime.trackPointerDragSuppressedKey
+    || window.performance.now() > renderRuntime.trackPointerDragSuppressUntil
+  ) {
+    return false
+  }
+
+  renderRuntime.trackPointerDragSuppressedKey = ''
+  renderRuntime.trackPointerDragSuppressUntil = 0
+  return true
+}
+
+function handleTrackPointerDragEnd(event) {
+  const pointerState = renderRuntime.trackPointerDragState
+  if (!pointerState || pointerState.pointerId !== event.pointerId) {
+    return
+  }
+
+  pointerState.clientX = event.clientX
+  pointerState.clientY = event.clientY
+  renderRuntime.trackPointerDragState = null
+  if (!pointerState.active) {
+    return
+  }
+
+  event.preventDefault()
+  const dropTarget = resolveTrackPointerDropTarget(pointerState)
+  suppressTrackPointerDragClick(pointerState.row)
+  clearTrackDragState()
+  if (dropTarget) {
+    void commitTrackMovePlan(dropTarget.plan)
+  }
+}
+
+function cancelTrackPointerDrag() {
+  const wasActive = Boolean(renderRuntime.trackPointerDragState?.active)
+  renderRuntime.trackPointerDragState = null
+  if (wasActive) {
+    clearTrackDragState()
+  }
+}
+
+function handleWallDragStart(event) {
+  const target = event.target instanceof Element ? event.target : null
+  const playlistHandle = target?.closest('[data-drag-playlist]')
+  if (playlistHandle) {
+    handlePlaylistHeaderDragStart(event, playlistHandle)
+    return
+  }
+
+  const trackDragHandle = target?.closest('[data-drag-track]')
+  const row = trackDragHandle?.closest('.track-row[data-play-track]')
+
+  if (!row) {
+    event.preventDefault()
+    return
+  }
+
+  if (!startTrackDrag(row, event.dataTransfer)) {
+    event.preventDefault()
+    return
+  }
+  row.addEventListener('dragend', scheduleTrackDragStateCleanup, { once: true })
 }
 
 function handleWallDragOver(event) {
@@ -12140,6 +12300,8 @@ function handleWallDragEnd() {
 }
 
 function clearCurrentPlayback() {
+  state.playIntentToken += 1
+  state.playToken += 1
   refs.audio.pause()
   cancelDeferredPauseRecord()
   refs.audio.removeAttribute('src')
@@ -12558,7 +12720,7 @@ function replaceQueueTrackAt(index, track) {
   scheduleRemotePlaybackPublish({ includeQueue: true })
 }
 
-async function playSpotifyPlaylist(playlist, trackId) {
+async function playSpotifyPlaylist(playlist, trackId, intentToken) {
   if (!playlist || !playlist.tracks.length) {
     return
   }
@@ -12571,6 +12733,9 @@ async function playSpotifyPlaylist(playlist, trackId) {
 
   if (appBridge && typeof appBridge.resolveSpotifyPlayback === 'function') {
     const result = await appBridge.resolveSpotifyPlayback(playlist)
+    if (intentToken !== state.playIntentToken) {
+      return
+    }
     if (result?.ok && Array.isArray(result.resolvedTracks) && result.resolvedTracks.length) {
       const resolvedTracks = result.resolvedTracks.map((track) => normalizePlaylistTrack(track))
       const resolvedQueueIndex = resolvedTracks.findIndex((track) => Number(track.id || 0) === Number(trackId || 0))
@@ -12585,14 +12750,15 @@ async function playSpotifyPlaylist(playlist, trackId) {
   state.queueMode = 'playlist'
   state.queuePlaylistId = playlist.id
   state.queueContextLabel = ''
-  await playQueueIndex(queueIndex)
+  await playQueueIndex(queueIndex, { intentToken })
 }
 
 async function playFromPlaylist(playlistId, trackId) {
+  const intentToken = ++state.playIntentToken
   const playlist = getPlaylistById(playlistId)
   if (!playlist || !playlist.tracks.length) return
   if (getPlaylistSourcePlatform(playlist) === 'spotify') {
-    await playSpotifyPlaylist(playlist, trackId)
+    await playSpotifyPlaylist(playlist, trackId, intentToken)
     return
   }
   const selectedTrack = (playlist.tracks || []).find((track) => track.id === trackId)
@@ -12606,10 +12772,11 @@ async function playFromPlaylist(playlistId, trackId) {
   state.queueMode = 'playlist'
   state.queuePlaylistId = playlistId
   state.queueContextLabel = ''
-  await playQueueIndex(queueIndex)
+  await playQueueIndex(queueIndex, { intentToken })
 }
 
 async function playRecommendedTrack(playlistId, trackId) {
+  const intentToken = ++state.playIntentToken
   const playlist = getPlaylistById(playlistId)
   const recommendationState = ensureRecommendationState(playlistId)
   const queue = recommendationState.tracks || []
@@ -12622,7 +12789,7 @@ async function playRecommendedTrack(playlistId, trackId) {
   state.queueMode = 'recommendation'
   state.queuePlaylistId = playlistId
   state.queueContextLabel = playlist ? `${playlist.name} / ${TEXT.recommendationsTitle}` : TEXT.recommendationsTitle
-  await playQueueIndex(queueIndex)
+  await playQueueIndex(queueIndex, { intentToken })
 }
 
 function waitForAudioMetadata(timeoutMs = AUDIO_SOURCE_WAIT_TIMEOUT_MS) {
@@ -12864,7 +13031,14 @@ async function refreshCurrentTrackAudioQuality(reason = AUDIO_QUALITY_REFRESH_RE
   })
 }
 
-async function playQueueIndex(index) {
+async function playQueueIndex(index, options = {}) {
+  const providedIntentToken = Number(options?.intentToken || 0)
+  const intentToken = providedIntentToken > 0
+    ? providedIntentToken
+    : ++state.playIntentToken
+  if (intentToken !== state.playIntentToken) {
+    return
+  }
   if (!state.queue.length || index < 0 || index >= state.queue.length) return
   state.queueIndex = index
   if (state.shuffle) {
@@ -12874,6 +13048,9 @@ async function playQueueIndex(index) {
   if (getTrackSourcePlatform(track) === 'spotify') {
     showToast(TEXT.spotifyPlaybackResolving)
     const resolvedTrack = await resolveSpotifyTrackForPlayback(track)
+    if (intentToken !== state.playIntentToken) {
+      return
+    }
     if (!resolvedTrack) {
       return
     }

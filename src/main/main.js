@@ -15,6 +15,7 @@ const { app, BrowserWindow, clipboard, dialog, ipcMain, screen, shell } = requir
 const { getCacheDirectoryInfo } = require('./cache-directory')
 const { createAppUpdater } = require('./app-updater')
 const { getPlaybackStats, incrementLocalPlayCount, writeCloudPlayCounts } = require('./playback-store')
+const { mutatePlaylistTracksReliably } = require('./playlist-track-mutation')
 const { readPreferences, writePreferences } = require('./preferences-store')
 const { createRemoteControlServer } = require('./remote-control-server')
 const { clearSession, getUserDataFilePath, readSession, writeSession } = require('./session-store')
@@ -133,6 +134,7 @@ let lyricsWindow = null
 let lyricsBoundsSaveTimer = null
 let lyricsClosingForQuit = false
 let svc = null
+let songUrlRequestController = null
 let hydrationRunId = 0
 let flushingPendingSubscribedPlaylistRemovals = false
 const pendingSubscribedPlaylistRemovals = new Map()
@@ -786,9 +788,19 @@ function isAuthError(error) {
 }
 
 function clearSessionAndCaches() {
+  cancelPendingSongUrlRequest()
   svc = null
   clearSession()
   clearPlaylistCaches()
+}
+
+function cancelPendingSongUrlRequest() {
+  if (!songUrlRequestController) {
+    return
+  }
+
+  songUrlRequestController.abort()
+  songUrlRequestController = null
 }
 
 function ensureServiceReady() {
@@ -2332,15 +2344,29 @@ function registerIpc() {
   })
 
   ipcMain.handle('getSongUrl', async (_event, songId, options = {}) => {
+    cancelPendingSongUrlRequest()
+    const controller = new AbortController()
+    songUrlRequestController = controller
+
     try {
       if (!svc) {
         throw new Error(TEXT.serviceNotReady)
       }
 
-      const source = await svc.getSongUrl(songId, options)
+      const source = await svc.getSongUrl(songId, {
+        ...options,
+        signal: controller.signal,
+      })
       return { ok: true, ...source }
     } catch (error) {
+      if (controller.signal.aborted) {
+        return { ok: false, cancelled: true }
+      }
       return { ok: false, error: error.message || String(error) }
+    } finally {
+      if (songUrlRequestController === controller) {
+        songUrlRequestController = null
+      }
     }
   })
 
@@ -2637,6 +2663,8 @@ function registerIpc() {
   ipcMain.handle('commitPlaylistTrackMove', async (_event, payload) => {
     const addedTargetTrackIds = []
     const removedSourceTrackIds = []
+    let sourceTracks = null
+    let targetTracks = null
 
     try {
       if (!svc) {
@@ -2648,8 +2676,8 @@ function registerIpc() {
       const trackId = Number(payload?.track?.id || 0)
       const trackIds = normalizeTrackIds(payload?.trackIds || payload?.tracks?.map((track) => track?.id), trackId)
       const keepSource = Boolean(payload?.keepSource)
-      const sourceTracks = Array.isArray(payload?.sourceTracks) ? normalizeTracks(payload.sourceTracks) : null
-      const targetTracks = Array.isArray(payload?.targetTracks) ? normalizeTracks(payload.targetTracks) : null
+      sourceTracks = Array.isArray(payload?.sourceTracks) ? normalizeTracks(payload.sourceTracks) : null
+      targetTracks = Array.isArray(payload?.targetTracks) ? normalizeTracks(payload.targetTracks) : null
 
       if (sourcePlaylistId <= 0 || targetPlaylistId <= 0 || !trackIds.length || !targetTracks?.length) {
         throw new Error('\u79fb\u52a8\u6b4c\u66f2\u5931\u8d25')
@@ -2665,19 +2693,26 @@ function registerIpc() {
         return { ok: true }
       }
 
-      // 网易云的批量歌单变更接口在部分账号/歌曲组合下只会实际处理第一首。
-      // 逐首提交，确保右键多选移动不会出现界面移动多首、服务器只移动一首。
-      for (const movedTrackId of trackIds) {
-        await svc.addTrackToPlaylist(targetPlaylistId, movedTrackId)
-        addedTargetTrackIds.push(movedTrackId)
-      }
+      // 先批量提交以避免逐首连续写触发 405，再读回确认；若服务端只处理
+      // 第一首，仅对遗漏歌曲做限速补偿。
+      await mutatePlaylistTracksReliably(svc, {
+        operation: 'add',
+        playlistId: targetPlaylistId,
+        trackIds,
+        expectedCount: targetTracks.length,
+      })
+      addedTargetTrackIds.push(...trackIds)
       await svc.updatePlaylistTrackOrder(targetPlaylistId, targetTracks.map((track) => track.id))
 
       if (!keepSource) {
-        for (const movedTrackId of trackIds) {
-          await svc.removeTrackFromPlaylist(sourcePlaylistId, movedTrackId)
-          removedSourceTrackIds.push(movedTrackId)
-        }
+        await mutatePlaylistTracksReliably(svc, {
+          operation: 'remove',
+          playlistId: sourcePlaylistId,
+          trackIds,
+          expectedCount: sourceTracks ? sourceTracks.length + trackIds.length : 0,
+          initialDelayMs: 300,
+        })
+        removedSourceTrackIds.push(...trackIds)
       }
 
       replacePlaylistTracksInCache(targetPlaylistId, targetTracks)
@@ -2704,9 +2739,13 @@ function registerIpc() {
       ) {
         if (removedSourceTrackIds.length) {
           try {
-            for (const movedTrackId of removedSourceTrackIds) {
-              await svc.addTrackToPlaylist(sourcePlaylistId, movedTrackId)
-            }
+            await mutatePlaylistTracksReliably(svc, {
+              operation: 'add',
+              playlistId: sourcePlaylistId,
+              trackIds: removedSourceTrackIds,
+              expectedCount: sourceTracks ? sourceTracks.length + removedSourceTrackIds.length : 0,
+              initialDelayMs: 300,
+            })
           } catch (rollbackError) {
             console.warn('failed to restore source playlist after move error', {
               sourcePlaylistId,
@@ -2718,9 +2757,13 @@ function registerIpc() {
         }
 
         try {
-          for (const movedTrackId of addedTargetTrackIds) {
-            await svc.removeTrackFromPlaylist(targetPlaylistId, movedTrackId)
-          }
+          await mutatePlaylistTracksReliably(svc, {
+            operation: 'remove',
+            playlistId: targetPlaylistId,
+            trackIds: addedTargetTrackIds,
+            expectedCount: targetTracks?.length || 0,
+            initialDelayMs: 300,
+          })
         } catch (rollbackError) {
           console.warn('failed to rollback playlist move after error', {
             sourcePlaylistId,
@@ -3068,6 +3111,7 @@ app.whenReady().then(() => {
 })
 
 app.on('before-quit', (event) => {
+  cancelPendingSongUrlRequest()
   stopVolumeAssistWheelListener()
   if (remoteControlServer) {
     void remoteControlServer.stop()

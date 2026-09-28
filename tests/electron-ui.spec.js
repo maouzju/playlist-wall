@@ -1533,6 +1533,57 @@ test('timed out song resolution does not leave playback stuck in resolving state
   await expect(page.locator('#player-title')).not.toContainText('正在解析')
 })
 
+test('a newer track click wins when an earlier Spotify match finishes late', async ({ page }) => {
+  await waitForWall(page, `${PAGE_URL}&spotify=1`)
+  await page.evaluate(async () => {
+    await refreshSpotifyImportLibrary({ silent: true })
+  })
+  await page.click('#tab-spotify')
+  await mockPlayableSongUrl(page, 160)
+
+  await page.evaluate(() => {
+    window.__mockSpotifySearchSequence = 0
+    window.__mockSearchSongsResult = (query) => {
+      const sequence = ++window.__mockSpotifySearchSequence
+      const name = String(query || '').match(/Spotify Mock Mix \d+/)?.[0] || 'Spotify Mock Mix 1'
+      const ordinal = Number(name.match(/\d+$/)?.[0] || 1)
+      const delayMs = sequence === 1 ? 180 : 20
+      return new Promise((resolve) => {
+        window.setTimeout(() => resolve({
+          ok: true,
+          tracks: [{
+            id: 900000 + ordinal,
+            name,
+            artists: ['Mock Artist'],
+            album: 'Mock Album',
+            durationMs: 180000,
+          }],
+        }), delayMs)
+      })
+    }
+  })
+
+  const card = page.locator('.playlist-card[data-playlist-id="7001"]')
+  const firstTrack = card.locator('.track-row[data-track-id="7001001"]')
+  const secondTrack = card.locator('.track-row[data-track-id="7001002"]')
+  await firstTrack.click()
+  await page.waitForTimeout(10)
+  await secondTrack.click()
+
+  await expect(page.locator('#player-title')).toHaveText('Spotify Mock Mix 2')
+  await page.waitForTimeout(240)
+  await expect(page.locator('#player-title')).toHaveText('Spotify Mock Mix 2')
+  await expect.poll(async () => {
+    return page.evaluate(() => Number(window.__mockLastSongUrlRequest?.songId || 0))
+  }).toBe(900002)
+})
+
+test('toast messages do not block track interactions', async ({ page }) => {
+  await waitForWall(page)
+  await page.evaluate(() => showToast('请求超时，请稍后重试', 'error'))
+  await expect(page.locator('#toast-wrap')).toHaveCSS('pointer-events', 'none')
+})
+
 test('settings auto-detect a GitHub update and expose the one-click update button', async ({ page }) => {
   await waitForWall(page, `${PAGE_URL}&appUpdate=available&appUpdateVersion=0.22.0`)
 
@@ -2880,12 +2931,36 @@ test('clicking an owned track keeps the normal pointer cursor', async ({ page })
   }).toBe('pointer')
 })
 
+test('tracks can be pointer-dragged from the full row', async ({ page }) => {
+  await waitForWall(page)
+
+  const card = page.locator('.playlist-card[data-playlist-id="102"]')
+  const source = card.locator('.track-row[data-track-id="102001"]')
+  const target = card.locator('.track-row[data-track-id="102003"]')
+  const sourceBox = await source.boundingBox()
+  const targetBox = await target.boundingBox()
+  if (!sourceBox || !targetBox) {
+    throw new Error('track pointer drag rows are not visible')
+  }
+
+  await page.mouse.move(sourceBox.x + 36, sourceBox.y + (sourceBox.height / 2))
+  await page.mouse.down()
+  await page.mouse.move(sourceBox.x + 48, sourceBox.y + (sourceBox.height / 2), { steps: 2 })
+  await page.mouse.move(targetBox.x + 36, targetBox.y + targetBox.height - 2, { steps: 6 })
+  await page.mouse.up()
+
+  await expect.poll(async () => {
+    return card.locator('.track-row').evaluateAll((rows) => rows.slice(0, 4).map((row) => row.getAttribute('data-track-id')))
+  }).toEqual(['102002', '102003', '102001', '102004'])
+})
+
 test('small pointer movement on a track still switches playback instead of starting a drag', async ({ page }) => {
   await waitForWall(page)
   await mockPlayableSongUrl(page, 160)
 
   const row = page.locator('.playlist-card[data-playlist-id="102"] .track-row[data-track-id="102002"]')
   await expect(row).toHaveAttribute('draggable', 'false')
+  await expect(row).toHaveAttribute('data-track-sortable', 'true')
   await expect(row.locator('.track-drag-handle')).toHaveAttribute('draggable', 'true')
 
   const box = await row.boundingBox()

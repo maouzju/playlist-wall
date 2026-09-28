@@ -1,14 +1,18 @@
+const { AsyncLocalStorage } = require('async_hooks')
 const fs = require('fs')
 const os = require('os')
 const path = require('path')
+const vm = require('vm')
 
 // NeteaseCloudMusicApi 的包入口会在 require 时同步加载全部 366 个接口模块（共 900+ 文件，
 // 冷启动可达数秒）。这里改成按需加载：第一次用到某个接口才加载对应模块文件，
 // 第一次真正发请求才加载共享的 util/request 工具链（axios 等）。
 const API_NAME_PATTERN = /^[a-z0-9_]+$/i
 const apiModuleCache = new Map()
+const neteaseRequestContext = new AsyncLocalStorage()
 let neteaseRequest = null
 let neteaseCookieToJson = null
+let axiosRequestControlsReady = false
 
 function ensureAnonymousTokenFile() {
   // NeteaseCloudMusicApi/util/request 顶层会同步读取该文件，原包入口负责创建它
@@ -28,6 +32,44 @@ function callNeteaseRequest(...args) {
     neteaseRequest = require('NeteaseCloudMusicApi/util/request')
   }
   return neteaseRequest(...args)
+}
+
+function ensureAxiosRequestControls() {
+  if (axiosRequestControlsReady) {
+    return
+  }
+
+  const axiosModule = require('axios')
+  const axios = axiosModule.default || axiosModule
+  axios.interceptors.request.use((config) => {
+    const context = neteaseRequestContext.getStore()
+    if (!context) {
+      return config
+    }
+
+    const timeoutMs = Number(context.timeoutMs || 0)
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      const configuredTimeoutMs = Number(config.timeout || 0)
+      config.timeout = configuredTimeoutMs > 0
+        ? Math.min(configuredTimeoutMs, timeoutMs)
+        : timeoutMs
+    }
+
+    if (context.signal && !config.signal) {
+      config.signal = context.signal
+    }
+
+    return config
+  })
+  axiosRequestControlsReady = true
+}
+
+function invokeApiWithRequestControls(fn, params, options = {}) {
+  ensureAxiosRequestControls()
+  return neteaseRequestContext.run({
+    timeoutMs: Number(options.timeoutMs || 0),
+    signal: options.signal || null,
+  }, () => fn(params))
 }
 
 function loadApiModule(name) {
@@ -104,6 +146,8 @@ const API_REQUEST_TIMEOUT_MS = 15000
 const API_MAX_ATTEMPTS = 5
 const API_RETRY_DELAY_MS = 2000
 const API_TIMEOUT_MESSAGE = '\u8bf7\u6c42\u8d85\u65f6\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5'
+const PLAYBACK_SOURCE_REQUEST_TIMEOUT_MS = 2500
+const PLAYBACK_SOURCE_FALLBACK_CRYPTO = 'weapi'
 const AUDIO_QUALITY_BEST = 'best'
 const AUDIO_QUALITY_LOSSLESS = 'lossless'
 const AUDIO_QUALITY_EXHIGH = 'exhigh'
@@ -125,6 +169,8 @@ const CONCERT_EVENT_KEYWORD_RE = /(\u6f14\u5531\u4f1a|\u5de1\u6f14|\u97f3\u4e50\
 const CONCERT_TICKET_SOURCE_TIMEOUT_MS = 8000
 const CONCERT_TICKET_SOURCE_LIMIT = 20
 const CONCERT_EXTERNAL_SOURCE_LIMIT = 80
+const CONCERT_EXTERNAL_KEYWORD_LIMIT = 100
+const CONCERT_EXTERNAL_SEARCH_CONCURRENCY = 4
 const CONCERT_EXTERNAL_TICKET_SOURCES = [
   {
     id: 'damai',
@@ -162,26 +208,84 @@ function createTimeoutError(message = API_TIMEOUT_MESSAGE) {
   return error
 }
 
-function withTimeout(promise, timeoutMs, timeoutMessage = API_TIMEOUT_MESSAGE) {
+function createAbortError() {
+  const error = new Error('\u8bf7\u6c42\u5df2\u53d6\u6d88')
+  error.name = 'AbortError'
+  error.code = 'ABORT_ERR'
+  return error
+}
+
+function isAbortError(error) {
+  return error?.name === 'AbortError'
+    || error?.code === 'ABORT_ERR'
+    || error?.code === 'ERR_CANCELED'
+}
+
+function isRetryableApiError(error) {
+  const causes = [error, error?.cause].filter(Boolean)
+  const status = causes
+    .map((item) => Number(item?.status || item?.body?.code || 0))
+    .find((value) => value > 0) || 0
+  const details = causes.map((item) => [
+    item?.code || '',
+    item?.message || '',
+    item?.body?.msg || '',
+    item?.body?.message || '',
+  ].join(' ')).join(' ')
+
+  return [408, 429, 500, 502, 503, 504].includes(status)
+    || /(ETIMEDOUT|ECONNABORTED|ECONNRESET|EAI_AGAIN|ENETUNREACH|socket hang up|timeout)/i.test(details)
+}
+
+function withTimeout(promise, timeoutMs, timeoutMessage = API_TIMEOUT_MESSAGE, signal = null) {
   const normalizedTimeoutMs = Number(timeoutMs || 0)
-  if (normalizedTimeoutMs <= 0) {
+  if (normalizedTimeoutMs <= 0 && !signal) {
     return Promise.resolve(promise)
   }
 
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(createTimeoutError(timeoutMessage))
-    }, normalizedTimeoutMs)
+    let settled = false
+    let timer = null
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer)
+        timer = null
+      }
+      if (signal) {
+        signal.removeEventListener('abort', handleAbort)
+      }
+    }
+
+    const settle = (callback, value) => {
+      if (settled) {
+        return
+      }
+      settled = true
+      cleanup()
+      callback(value)
+    }
+
+    const handleAbort = () => settle(reject, createAbortError())
+
+    if (signal?.aborted) {
+      handleAbort()
+      return
+    }
+
+    if (signal) {
+      signal.addEventListener('abort', handleAbort, { once: true })
+    }
+
+    if (normalizedTimeoutMs > 0) {
+      timer = setTimeout(() => {
+        settle(reject, createTimeoutError(timeoutMessage))
+      }, normalizedTimeoutMs)
+    }
 
     Promise.resolve(promise).then(
-      (value) => {
-        clearTimeout(timer)
-        resolve(value)
-      },
-      (error) => {
-        clearTimeout(timer)
-        reject(error)
-      }
+      (value) => settle(resolve, value),
+      (error) => settle(reject, error)
     )
   })
 }
@@ -1584,8 +1688,41 @@ function normalizeExternalTicketEvents(items, ticketSource, options = {}) {
     .slice(0, limit)
 }
 
+function findShowstartListData(source, depth = 0) {
+  if (!source || typeof source !== 'object' || depth > 6) {
+    return null
+  }
+  if (Array.isArray(source.listData)) {
+    return source.listData
+  }
+  for (const value of Object.values(source)) {
+    const found = findShowstartListData(value, depth + 1)
+    if (found) {
+      return found
+    }
+  }
+  return null
+}
+
 function extractShowstartNuxtListData(html) {
   const text = String(html || '')
+  // 秀动页面的 __NUXT__ 是压缩后的 IIFE，listData 里会引用 a/b/Z 这类形参，
+  // 单独截取 listData 求值会抛 ReferenceError，所以要在隔离上下文里执行整段脚本。
+  const scriptMatch = text.match(/window\.__NUXT__\s*=\s*([\s\S]*?)<\/script>/)
+  if (scriptMatch) {
+    try {
+      const nuxt = vm.runInNewContext(
+        `(${scriptMatch[1].trim().replace(/;+$/, '')})`,
+        Object.create(null),
+        { timeout: 1000 }
+      )
+      const listData = findShowstartListData(nuxt)
+      if (listData) {
+        return JSON.parse(JSON.stringify(listData))
+      }
+    } catch {}
+  }
+
   const match = text.match(/listData\s*:\s*(\[[\s\S]*?\])\s*,\s*timeOption/)
   if (!match) {
     return []
@@ -1738,21 +1875,30 @@ async function callApi(name, params, options = {}) {
   const timeoutMessage = typeof options.timeoutMessage === 'string' && options.timeoutMessage.trim()
     ? options.timeoutMessage.trim()
     : API_TIMEOUT_MESSAGE
+  const signal = options.signal || null
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
-      const response = await withTimeout(fn(params), timeoutMs, timeoutMessage)
+      if (signal?.aborted) {
+        throw createAbortError()
+      }
+
+      const response = await withTimeout(
+        invokeApiWithRequestControls(fn, params, { timeoutMs, signal }),
+        timeoutMs,
+        timeoutMessage,
+        signal
+      )
       if (!response || typeof response !== 'object') {
         throw new Error(`Bad response from ${name}`)
       }
       return response
     } catch (error) {
-      const errorCode = error && error.code ? String(error.code) : ''
-      const msg = error && error.message ? error.message : ''
-      const body = error && error.body ? error.body : null
-      const bodyMsg = body && (body.msg || body.message) ? (body.msg || body.message) : ''
-      const status = (error && error.status) || (body && body.code) || 0
-      const retryable = /(ETIMEDOUT|timeout|502|ECONNRESET)/i.test(`${errorCode} ${msg} ${bodyMsg} ${status}`)
+      if (signal?.aborted || isAbortError(error)) {
+        throw createAbortError()
+      }
+
+      const retryable = isRetryableApiError(error)
       if (!retryable || attempt === maxAttempts) {
         throw createApiError(
           error,
@@ -2237,22 +2383,41 @@ class NeteaseService {
 
   async getSongUrl(songId, options = {}) {
     const levels = buildSongUrlLevelCandidates(options?.preferredQuality)
+    const requestTimeoutMs = Number.isFinite(Number(options?.requestTimeoutMs))
+      && Number(options.requestTimeoutMs) > 0
+      ? Math.max(50, Math.round(Number(options.requestTimeoutMs)))
+      : PLAYBACK_SOURCE_REQUEST_TIMEOUT_MS
     let fallbackSource = null
 
     for (const level of levels) {
-      // 切歌是交互路径：网易偶发 ECONNRESET 时连接会挂十几秒，但立刻重试通常马上成功。
-      // 这里用“短超时 + 快速重试”，保证两次尝试都落在前端 10s 解析预算内，
-      // 而不是默认的 15s x 5 次（前端早已放弃，重试全部白跑）。
-      const response = await callApi('song_url_v1', {
-        cookie: this.cookie,
-        id: songId,
-        level,
-      }, {
-        timeoutMs: 4000,
-        maxAttempts: 2,
-        retryDelayMs: 500,
+      const requestOptions = {
+        timeoutMs: requestTimeoutMs,
+        maxAttempts: 1,
+        retryDelayMs: 0,
         fallbackMessage: '获取播放地址失败',
-      })
+        signal: options?.signal || null,
+      }
+      let response
+
+      try {
+        response = await callApi('song_url_v1', {
+          cookie: this.cookie,
+          id: songId,
+          level,
+        }, requestOptions)
+      } catch (error) {
+        if (options?.signal?.aborted || isAbortError(error) || !isRetryableApiError(error)) {
+          throw error
+        }
+
+        // 主接口偶发挂起时，切到另一个域名的 Web 路由，避免在同一条坏连接上重复等待。
+        response = await callApi('song_url_v1', {
+          cookie: this.cookie,
+          id: songId,
+          level,
+          crypto: PLAYBACK_SOURCE_FALLBACK_CRYPTO,
+        }, requestOptions)
+      }
       const data = response.body?.data?.[0]
       if (data?.url) {
         return normalizeSongSource(data, level)
@@ -3006,13 +3171,18 @@ class NeteaseService {
   }
 
   async searchExternalTicketEvents(options = {}) {
-    const keywords = asArray(options?.keywords)
+    const seenKeywords = new Set()
+    const uniqueKeywords = asArray(options?.keywords)
       .map(stripHtml)
-      .filter(Boolean)
-    const uniqueKeywords = [...new Set(keywords.map((keyword) => normalizeConcertLookupText(keyword)))]
-      .map((_, index) => keywords[index])
-      .filter(Boolean)
-      .slice(0, 5)
+      .filter((keyword) => {
+        const key = normalizeConcertLookupText(keyword)
+        if (!key || seenKeywords.has(key)) {
+          return false
+        }
+        seenKeywords.add(key)
+        return true
+      })
+      .slice(0, CONCERT_EXTERNAL_KEYWORD_LIMIT)
 
     if (!uniqueKeywords.length) {
       return []
@@ -3029,7 +3199,7 @@ class NeteaseService {
       })
     }
 
-    const results = await mapWithConcurrency(tasks, 2, async (ticketSource) => {
+    const results = await mapWithConcurrency(tasks, CONCERT_EXTERNAL_SEARCH_CONCURRENCY, async (ticketSource) => {
       try {
         const response = await fetch(ticketSource.url, {
           headers: {
@@ -3085,15 +3255,18 @@ class NeteaseService {
       return withTicketSources
     }
 
+    // 关注歌手优先：之前日历活动标题排在前面，会把有限的搜索名额占满，导致歌手本身搜不到。
     const keywordSet = new Set()
+    asArray(options?.keywords).map(stripHtml).filter(Boolean).forEach((keyword) => keywordSet.add(keyword))
     withTicketSources.forEach((event) => {
-      [
-        event.title,
-        ...asArray(event.artists),
-      ].map(stripHtml).filter(Boolean).forEach((keyword) => keywordSet.add(keyword))
+      asArray(event.artists).map(stripHtml).filter(Boolean).forEach((keyword) => keywordSet.add(keyword))
     })
-    const fallbackKeywords = asArray(options?.keywords).map(stripHtml).filter(Boolean)
-    fallbackKeywords.forEach((keyword) => keywordSet.add(keyword))
+    withTicketSources.forEach((event) => {
+      const title = stripHtml(event.title)
+      if (title) {
+        keywordSet.add(title)
+      }
+    })
 
     const externalEvents = filterConcertEventsByArtists(await this.searchExternalTicketEvents({
       ...options,
