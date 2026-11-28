@@ -3389,7 +3389,7 @@ test.describe('playlist galaxy', () => {
     await page.mouse.move(planet.x, planet.y)
     await expect(page.locator('#galaxy-tooltip')).toBeVisible()
     await expect(page.locator('#galaxy-tooltip .galaxy-tip__name')).toHaveText(planetName)
-    await expect(page.locator('#galaxy-tooltip .galaxy-tip__meta')).toContainText('爵士 · 气态星球')
+    await expect(page.locator('#galaxy-tooltip .galaxy-tip__meta')).toContainText('爵士 · 唱片星球')
     await expect(page.locator('#galaxy-tooltip .galaxy-tip__peer').first()).toContainText('爵士')
 
     // 点星球飞过去
@@ -3397,7 +3397,7 @@ test.describe('playlist galaxy', () => {
     await settleGalaxy(page)
     await expect(page.locator('#galaxy-planet-bar')).toBeVisible()
     await expect(page.locator('#galaxy-planet-name')).toHaveText(planetName)
-    await expect(page.locator('#galaxy-planet-meta')).toContainText('气态星球')
+    await expect(page.locator('#galaxy-planet-meta')).toContainText('唱片星球')
     expect(await page.evaluate(() => galaxyRuntime.view.getEnteredId())).toBe(planet.id)
     await expect(page.locator('#galaxy-hint')).toContainText('点一个地点')
 
@@ -3428,7 +3428,7 @@ test.describe('playlist galaxy', () => {
     await page.evaluate(() => void playFromPlaylist(331, 331002))
     await page.waitForFunction(() => galaxyRuntime.view.getEnteredId() === 331 && !galaxyRuntime.view.isAnimating(), null, { timeout: 30000 })
     await expect(page.locator('#galaxy-planet-name')).toHaveText('电子 2')
-    await expect(page.locator('#galaxy-planet-meta')).toContainText('霓虹星球')
+    await expect(page.locator('#galaxy-planet-meta')).toContainText('频谱星球')
 
     // Esc 先回星图
     await page.keyboard.press('Escape')

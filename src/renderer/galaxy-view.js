@@ -32,8 +32,6 @@
   // 飞到星球跟前时，星球的半径占画面高度的多少：四周要留出一圈黑的太空
   const PLANET_VIEW_RATIO = 0.3
   const HALO_SCALE = 1.09
-  const RING_INNER = 1.32
-  const RING_OUTER = 1.85
   const IDLE_FRAME_MS = 31
   // 地点（歌）的小点像地图一样分远近：相邻两个地点在屏幕上隔得比 SPOT_HIDE_SPACING 还近就不画，
   // 隔到 SPOT_SHOW_SPACING 以上才全亮。几千首歌的星球平时是干净的，鼠标照到哪、哪一小片才亮。
@@ -132,7 +130,6 @@
     // ---------- 场景里固定的东西 ----------
 
     const sphereGeometry = new THREE.SphereGeometry(1, 64, 40)
-    const ringGeometry = new THREE.RingGeometry(RING_INNER, RING_OUTER, 96, 1)
 
     const stars = buildStars()
     scene.add(stars)
@@ -529,6 +526,310 @@
 
     // ---------- 数据 ----------
 
+    // ---------- 每种星球身上的东西 ----------
+    // 一种风格一个点子，都长在轮廓上，离远了也认得出：
+    // 古典 五线谱环和音符；爵士 一张黑胶唱片；摇滚 崩出去的碎石；电子 一圈会跳的频谱；民谣 比例夸张的大树；
+    // 氛围 两极的极光；日系 一圈花瓣；说唱 一条金链子；流行 小月亮；原声 一簇簇水晶。
+
+    const UP = new THREE.Vector3(0, 1, 0)
+    // 这些星球腰上有一圈东西：整颗多歪一点，那一圈才看得出是个圈
+    const RINGED_STYLES = new Set(['classical', 'jazz', 'electronic', 'anime', 'hiphop', 'pop'])
+    const featureColor = new THREE.Color()
+    const featureGeometry = {
+      band: new THREE.RingGeometry(1.05, 2, 128, 1),
+      rock: new THREE.IcosahedronGeometry(1, 0),
+      bar: new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0),
+      cone: new THREE.ConeGeometry(1, 1, 7).translate(0, 0.5, 0),
+      trunk: new THREE.CylinderGeometry(1, 1, 1, 5).translate(0, 0.5, 0),
+      crystal: new THREE.LatheGeometry([new THREE.Vector2(0.8, 0), new THREE.Vector2(1, 0.7), new THREE.Vector2(0, 1)], 6),
+      link: new THREE.TorusGeometry(1, 0.26, 6, 14),
+      petal: new THREE.CircleGeometry(1, 14),
+      ball: new THREE.SphereGeometry(1, 14, 10),
+      curtain: new THREE.CylinderGeometry(1.16, 1, 1, 72, 1, true).translate(0, 0.5, 0),
+    }
+
+    function createRandom(seed) {
+      let state = seed >>> 0
+      return () => {
+        state = (state + 0x6d2b79f5) >>> 0
+        let value = state
+        value = Math.imul(value ^ (value >>> 15), value | 1)
+        value ^= value + Math.imul(value ^ (value >>> 7), value | 61)
+        return ((value ^ (value >>> 14)) >>> 0) / 4294967296
+      }
+    }
+
+    function buildFeatures(node, styleId, hash, seed, dim) {
+      const random = createRandom(hash)
+      const between = (min, max) => min + (max - min) * random()
+      const mix = (from, to, t) => from + (to - from) * t
+      const materials = []
+      const meshes = []
+      // orbit：绕着星球慢慢转的那一圈东西。长在地表上的东西直接挂在 node.mesh 上，跟着星球自转
+      const orbit = new THREE.Group()
+      node.group.add(orbit)
+      let orbitSpeed = 0
+      let pulse = null
+
+      const solid = ({ color, emissive = [0, 0, 0], spec = 0.1, flat = true, doubleSide = false }) => {
+        const material = new THREE.ShaderMaterial({
+          uniforms: {
+            uColor: { value: new THREE.Vector3(...color) },
+            uEmissive: { value: new THREE.Vector3(...emissive) },
+            uSpec: { value: spec },
+            uFlat: { value: flat ? 1 : 0 },
+            uPulse: { value: 0 },
+            uSeed: { value: seed },
+            uTime: shared.uTime,
+            uLightDir: shared.uLightDir,
+            uDim: dim,
+          },
+          vertexShader: shaders.FEATURE_VERTEX,
+          fragmentShader: shaders.FEATURE_FRAGMENT,
+          side: doubleSide ? THREE.DoubleSide : THREE.FrontSide,
+        })
+        materials.push(material)
+        return material
+      }
+      // 同一个模型摆很多个，各有各的位置和颜色
+      const scatter = (parent, geometry, material, items) => {
+        const mesh = new THREE.InstancedMesh(geometry, material, items.length)
+        items.forEach((item, index) => {
+          mesh.setMatrixAt(index, item.matrix)
+          mesh.setColorAt(index, featureColor.setRGB(...(item.tint || [1, 1, 1])))
+        })
+        mesh.frustumCulled = false
+        parent.add(mesh)
+        meshes.push(mesh)
+      }
+      // 腰上的一圈平面（五线谱 / 黑胶唱片）
+      const band = (mode, inner, outer) => {
+        const material = new THREE.ShaderMaterial({
+          uniforms: { uMode: { value: mode }, uInner: { value: inner }, uOuter: { value: outer }, uLightDir: shared.uLightDir, uDim: dim },
+          vertexShader: shaders.RING_VERTEX,
+          fragmentShader: shaders.RING_FRAGMENT,
+          side: THREE.DoubleSide,
+          transparent: true,
+          depthWrite: false,
+        })
+        materials.push(material)
+        const mesh = new THREE.Mesh(featureGeometry.band, material)
+        mesh.rotation.x = Math.PI / 2
+        orbit.add(mesh)
+      }
+      // 腰上那一圈里 angle 处、离球心 radius、高出环面 lift 的位置，以及那里的径向和切线
+      const onRing = (angle, radius, lift = 0) => {
+        const radial = new THREE.Vector3(Math.cos(angle), 0, Math.sin(angle))
+        return {
+          radial,
+          tangent: new THREE.Vector3(-Math.sin(angle), 0, Math.cos(angle)),
+          position: radial.clone().multiplyScalar(radius).setY(lift),
+        }
+      }
+      // 摆在 position：模型的 x、y 轴分别朝 axisX、axisY，再按 size 缩放
+      const place = (position, axisX, axisY, size) => new THREE.Matrix4()
+        .makeBasis(axisX, axisY, new THREE.Vector3().crossVectors(axisX, axisY))
+        .scale(new THREE.Vector3(...size))
+        .setPosition(position)
+      // 立着长：底面在 base，朝 direction 长出去
+      const standing = (base, direction, width, height, twist = 0) => new THREE.Matrix4().compose(
+        base,
+        new THREE.Quaternion().setFromUnitVectors(UP, direction).multiply(new THREE.Quaternion().setFromAxisAngle(UP, twist)),
+        new THREE.Vector3(width, height, width)
+      )
+      // 随便朝一个方向翻着
+      const tumbled = (position, size) => new THREE.Matrix4().compose(
+        position,
+        new THREE.Quaternion().setFromEuler(new THREE.Euler(between(0, 6.28), between(0, 6.28), between(0, 6.28))),
+        new THREE.Vector3(...size)
+      )
+      const randomDirection = () => {
+        const y = between(-1, 1)
+        const angle = between(0, Math.PI * 2)
+        const ring = Math.sqrt(1 - y * y)
+        return new THREE.Vector3(Math.cos(angle) * ring, y, Math.sin(angle) * ring)
+      }
+
+      if (styleId === 'classical') {
+        // 五线谱：五条线绕一圈，线上落着几个音符
+        const inner = 1.4
+        const outer = 1.9
+        band(1, inner, outer)
+        const heads = []
+        const stems = []
+        const count = 12
+        for (let index = 0; index < count; index += 1) {
+          const line = Math.floor(random() * 5)
+          const spot = onRing((index / count) * Math.PI * 2 + between(-0.15, 0.15), inner + (0.1 + 0.2 * line) * (outer - inner))
+          const outward = line < 3 ? 1 : -1
+          heads.push({ matrix: place(spot.position, spot.tangent, spot.radial, [0.05, 0.036, 0.03]) })
+          stems.push({
+            matrix: place(
+              spot.position.clone().addScaledVector(spot.tangent, 0.042 * outward),
+              spot.tangent,
+              spot.radial.clone().multiplyScalar(outward),
+              [0.012, 0.17, 0.012]
+            ),
+          })
+        }
+        const ink = solid({ color: [0.96, 0.9, 0.76], emissive: [0.32, 0.29, 0.22], spec: 0.3, flat: false })
+        scatter(orbit, featureGeometry.ball, ink, heads)
+        scatter(orbit, featureGeometry.bar, ink, stems)
+        orbitSpeed = 0.05
+      } else if (styleId === 'jazz') {
+        // 黑胶唱片：星球是中间那张标
+        band(2, 1.14, 1.95)
+      } else if (styleId === 'rock') {
+        // 从一侧崩出去的碎石：越远越小、散得越开
+        const angle = between(0, Math.PI * 2)
+        const away = new THREE.Vector3(Math.cos(angle), between(0.15, 0.5), Math.sin(angle)).normalize()
+        const sideA = new THREE.Vector3().crossVectors(away, UP).normalize()
+        const sideB = new THREE.Vector3().crossVectors(away, sideA)
+        const rocks = []
+        for (let index = 0; index < 26; index += 1) {
+          const far = Math.pow(random(), 0.8)
+          const spread = 0.12 + far * 0.5
+          const position = away.clone().multiplyScalar(1.02 + far)
+            .addScaledVector(sideA, between(-spread, spread))
+            .addScaledVector(sideB, between(-spread, spread))
+          const size = (0.26 - far * 0.2) * between(0.6, 1.1)
+          const shade = between(0.7, 1.2)
+          rocks.push({
+            matrix: tumbled(position, [size * between(0.7, 1.2), size * between(0.6, 1), size * between(0.7, 1.2)]),
+            tint: [shade, shade * 0.95, shade * 0.92],
+          })
+        }
+        scatter(node.mesh, featureGeometry.rock, solid({ color: [0.3, 0.27, 0.27], emissive: [0.05, 0.012, 0], spec: 0.15 }), rocks)
+      } else if (styleId === 'electronic') {
+        // 一圈频谱柱，朝外一伸一缩；正在播这张歌单时跳得更高
+        const bars = []
+        const count = 60
+        for (let index = 0; index < count; index += 1) {
+          const angle = (index / count) * Math.PI * 2
+          const spot = onRing(angle, 1.36)
+          const warm = 0.5 + 0.5 * Math.sin(angle * 2 + seed)
+          bars.push({
+            matrix: place(spot.position, spot.tangent, spot.radial, [0.034, 0.075, 0.03]),
+            tint: [mix(0.2, 1, warm), mix(0.9, 0.32, warm), mix(1, 0.86, warm)],
+          })
+        }
+        const neon = solid({ color: [0.03, 0.04, 0.06], emissive: [0.85, 0.85, 0.85], spec: 0 })
+        pulse = neon.uniforms.uPulse
+        pulse.value = 2.4
+        scatter(orbit, featureGeometry.bar, neon, bars)
+        orbitSpeed = 0.03
+      } else if (styleId === 'folk') {
+        // 十来棵比例夸张的大树，偶尔有一棵是秋天的颜色
+        const trunks = []
+        const lower = []
+        const upper = []
+        const planted = []
+        for (let tries = 0; planted.length < 14 && tries < 120; tries += 1) {
+          const direction = randomDirection()
+          if (Math.abs(direction.y) > 0.9 || planted.some((other) => other.dot(direction) > 0.9)) continue
+          planted.push(direction)
+          const size = between(0.95, 1.4)
+          const twist = between(0, 6.28)
+          const shade = between(0.8, 1.15)
+          const leaf = random() < 0.2 ? [0.78, 0.42, 0.16] : [0.18 * shade, 0.4 * shade, 0.18 * shade]
+          const at = (height) => direction.clone().multiplyScalar(0.98 + height * size)
+          trunks.push({ matrix: standing(at(0), direction, 0.02 * size, 0.08 * size), tint: [0.35, 0.24, 0.16] })
+          lower.push({ matrix: standing(at(0.06), direction, 0.11 * size, 0.15 * size, twist), tint: leaf })
+          upper.push({ matrix: standing(at(0.15), direction, 0.08 * size, 0.14 * size, twist + 0.4), tint: leaf })
+        }
+        const wood = solid({ color: [1, 1, 1], spec: 0.02 })
+        scatter(node.mesh, featureGeometry.trunk, wood, trunks)
+        scatter(node.mesh, featureGeometry.cone, wood, lower)
+        scatter(node.mesh, featureGeometry.cone, wood, upper)
+      } else if (styleId === 'ambient') {
+        // 两极各立着一圈极光
+        for (const side of [1, -1]) {
+          const material = new THREE.ShaderMaterial({
+            uniforms: { uTime: shared.uTime, uSeed: { value: seed + side * 3 }, uDim: dim },
+            vertexShader: shaders.AURORA_VERTEX,
+            fragmentShader: shaders.AURORA_FRAGMENT,
+            side: THREE.DoubleSide,
+            blending: THREE.AdditiveBlending,
+            transparent: true,
+            depthWrite: false,
+          })
+          materials.push(material)
+          const curtain = new THREE.Mesh(featureGeometry.curtain, material)
+          const latitude = between(0.82, 0.98)
+          curtain.position.y = Math.sin(latitude) * side
+          curtain.scale.set(Math.cos(latitude) * 1.02, 0.42 * side, Math.cos(latitude) * 1.02)
+          curtain.frustumCulled = false
+          node.group.add(curtain)
+        }
+      } else if (styleId === 'anime') {
+        // 一圈飘着的花瓣
+        const petals = []
+        for (let index = 0; index < 64; index += 1) {
+          const spot = onRing(between(0, Math.PI * 2), between(1.38, 1.9), between(-0.06, 0.06))
+          const size = between(0.03, 0.06)
+          const pale = random()
+          petals.push({ matrix: tumbled(spot.position, [size, size * 0.62, 1]), tint: [1, 0.62 + 0.3 * pale, 0.74 + 0.2 * pale] })
+        }
+        scatter(orbit, featureGeometry.petal, solid({ color: [0.95, 0.95, 0.95], emissive: [0.22, 0.2, 0.21], spec: 0, flat: false, doubleSide: true }), petals)
+        orbitSpeed = 0.07
+      } else if (styleId === 'hiphop') {
+        // 一条金链子：链环一个平着、一个立着，一环扣一环
+        const links = []
+        const count = 46
+        for (let index = 0; index < count; index += 1) {
+          const spot = onRing((index / count) * Math.PI * 2, 1.5)
+          const axisY = index % 2 ? new THREE.Vector3().crossVectors(spot.tangent, spot.radial) : spot.radial
+          links.push({ matrix: place(spot.position, spot.tangent, axisY, [0.125, 0.082, 0.1]) })
+        }
+        scatter(orbit, featureGeometry.link, solid({ color: [0.92, 0.68, 0.22], emissive: [0.12, 0.085, 0.02], spec: 0.9, flat: false }), links)
+        orbitSpeed = 0.045
+      } else if (styleId === 'pop') {
+        // 一两颗小月亮
+        const moons = []
+        const count = random() < 0.5 ? 1 : 2
+        for (let index = 0; index < count; index += 1) {
+          const spot = onRing(between(0, Math.PI * 2), 1.75 + index * 0.45, between(-0.15, 0.15))
+          const size = index ? 0.07 : 0.12
+          moons.push({ matrix: new THREE.Matrix4().compose(spot.position, new THREE.Quaternion(), new THREE.Vector3(size, size, size)) })
+        }
+        scatter(orbit, featureGeometry.ball, solid({ color: [0.6, 0.6, 0.64], spec: 0.03, flat: false }), moons)
+        orbitSpeed = 0.16
+      } else if (styleId === 'ost') {
+        // 几簇水晶：每簇一根高的，旁边岔出几根矮的；青到紫，自己微微发光
+        const crystals = []
+        for (let cluster = 0; cluster < 9; cluster += 1) {
+          const center = randomDirection()
+          const hue = random()
+          const count = 3 + Math.floor(random() * 3)
+          for (let index = 0; index < count; index += 1) {
+            const lean = index ? center.clone().addScaledVector(randomDirection(), 0.45).normalize() : center
+            const height = index ? between(0.12, 0.22) : between(0.26, 0.38)
+            const shade = between(0.8, 1.15)
+            crystals.push({
+              matrix: standing(
+                center.clone().multiplyScalar(0.96).addScaledVector(lean.clone().sub(center), 0.25),
+                lean,
+                height * between(0.28, 0.36),
+                height,
+                between(0, 1)
+              ),
+              tint: [mix(0.4, 0.72, hue) * shade, mix(0.88, 0.5, hue) * shade, mix(0.95, 1, hue) * shade],
+            })
+          }
+        }
+        scatter(node.mesh, featureGeometry.crystal, solid({ color: [0.62, 0.62, 0.68], emissive: [0.42, 0.42, 0.45], spec: 0.9 }), crystals)
+      }
+
+      return {
+        materials,
+        meshes,
+        update(dt, playingHere) {
+          if (orbitSpeed) orbit.rotation.y += dt * orbitSpeed
+          if (pulse) pulse.value += ((playingHere ? 4.2 : 2.4) - pulse.value) * Math.min(1, dt * 3)
+        },
+      }
+    }
+
     function createPlanet(node) {
       const styleId = node.style?.id || 'unknown'
       const hash = hashId(node.id)
@@ -541,7 +842,8 @@
       const haloScale = styleId === 'unknown' ? 1.03 : HALO_SCALE
 
       const group = new THREE.Group()
-      group.rotation.set(styleId === 'classical' ? 0.28 + randomB * 0.3 : (randomB - 0.5) * 0.5, 0, (randomA - 0.5) * 0.9)
+      const ringed = RINGED_STYLES.has(styleId)
+      group.rotation.set(ringed ? 0.28 + randomB * 0.3 : (randomB - 0.5) * 0.5, 0, (randomA - 0.5) * 0.9)
 
       const material = new THREE.ShaderMaterial({
         uniforms: {
@@ -579,27 +881,14 @@
       halo.scale.setScalar(haloScale)
       group.add(halo)
 
-      let ringMaterial = null
-      if (styleId === 'classical') {
-        ringMaterial = new THREE.ShaderMaterial({
-          uniforms: { uSeed: { value: seed }, uDim: material.uniforms.uDim, uInner: { value: RING_INNER }, uOuter: { value: RING_OUTER } },
-          vertexShader: shaders.RING_VERTEX,
-          fragmentShader: shaders.RING_FRAGMENT,
-          side: THREE.DoubleSide,
-          transparent: true,
-          depthWrite: false,
-        })
-        const ring = new THREE.Mesh(ringGeometry, ringMaterial)
-        ring.rotation.x = Math.PI / 2
-        group.add(ring)
-      }
-
       scene.add(group)
       node.group = group
       node.mesh = mesh
       node.material = material
       node.halo = halo
-      node.disposables = [material, haloMaterial, ringMaterial].filter(Boolean)
+      node.ringed = ringed
+      node.features = buildFeatures(node, styleId, hash, seed, material.uniforms.uDim)
+      node.disposables = [material, haloMaterial, ...node.features.materials]
       node.spin = (0.035 + randomB * 0.05) * (styleId === 'jazz' ? 1.8 : 1) * (randomA > 0.5 ? 1 : -1)
       node.spinFactor = 1
       node.dim = 1
@@ -615,6 +904,7 @@
     function disposePlanet(node) {
       disposeSpots(node.id)
       if (node.group) scene.remove(node.group)
+      for (const mesh of node.features?.meshes || []) mesh.dispose()
       for (const material of node.disposables || []) material.dispose()
     }
 
@@ -1074,6 +1364,7 @@
         const spinTarget = 1 - smoothstep(0.1, 0.9, node.surfaceAlpha)
         node.spinFactor += (spinTarget - node.spinFactor) * Math.min(1, dt * 6)
         node.mesh.rotation.y += node.spin * dt * node.spinFactor
+        node.features.update(dt, playback.playing && playback.playlistId === node.id)
         const dimTarget = !focus || focus.has(node.id) ? 1 : DIM_LEVEL
         node.dim += (dimTarget - node.dim) * Math.min(1, dt * 12)
         node.material.uniforms.uDim.value = node.dim * (0.25 + 0.75 * node.appear)
@@ -1283,7 +1574,7 @@
         if (!forced && radius < 4) continue
         const label = getLabel(node.name || '', maxLabelWidth)
         // 名字先放星球下面，被挡住就换到上面，两边都放不下才不写
-        const halo = radius * (node.style?.id === 'classical' ? 0.22 : 0.05)
+        const halo = radius * (node.ringed ? 0.22 : 0.05)
         let rect = null
         let blocked = true
         for (const top of [y + radius + halo + 4, y - radius - halo - 3 - labelHeight]) {
@@ -1635,7 +1926,7 @@
       const node = hoverId === null ? null : nodes.get(hoverId)
       if (!tooltip || !node) return
       const chip = chips.find((item) => item.id === hoverId)
-      const radius = chip ? chip.r : node.screen.radius * (node.style?.id === 'classical' ? 1.4 : 1.15)
+      const radius = chip ? chip.r : node.screen.radius * (node.ringed ? 1.4 : 1.15)
       const x = chip ? chip.x : node.screen.x
       const y = chip ? chip.y : node.screen.y
       const tipWidth = tooltip.offsetWidth

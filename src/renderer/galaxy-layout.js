@@ -45,22 +45,22 @@
   // 风格 → 星球。words 里的英文按整词匹配，中文按包含匹配。
   const STYLES = [
     {
-      id: 'classical', label: '古典', planet: '冰环星球',
+      id: 'classical', label: '古典', planet: '五线谱星球',
       words: ['classical', 'classic', 'baroque', 'bach', 'mozart', 'beethoven', 'chopin', 'debussy', 'satie', 'piano',
         'symphony', 'orchestra', 'impressionism', 'neoclassical', 'chamber',
         '古典', '巴赫', '莫扎特', '贝多芬', '肖邦', '德彪西', '萨蒂', '钢琴', '交响', '室内乐', '巴洛克', '管风琴', '协奏', '奏鸣', '印象派'],
     },
     {
-      id: 'jazz', label: '爵士', planet: '气态星球',
+      id: 'jazz', label: '爵士', planet: '唱片星球',
       words: ['jazz', 'bossa', 'bossanova', 'swing', 'blues', 'soul', 'funk', 'bebop', '爵士', '蓝调', '布鲁斯', '放克', '灵魂乐'],
     },
     {
-      id: 'rock', label: '摇滚', planet: '熔岩星球',
+      id: 'rock', label: '摇滚', planet: '碎裂星球',
       words: ['rock', 'postrock', 'metal', 'punk', 'grunge', 'emo', 'hardcore', 'shoegaze', 'indie',
         '摇滚', '金属', '朋克', '后摇', '数摇', '乐队'],
     },
     {
-      id: 'electronic', label: '电子', planet: '霓虹星球',
+      id: 'electronic', label: '电子', planet: '频谱星球',
       words: ['electro', 'electronic', 'electronica', 'edm', 'synth', 'synthwave', 'house', 'techno', 'trance', 'dubstep',
         'dnb', 'breakcore', 'idm', 'vaporwave', 'chiptune', 'cyber', 'cyberpunk', 'digital', 'minimal', 'remix', 'aero',
         '电子', '电音', '赛博', '蒸汽波', '合成器', '舞曲'],
@@ -70,19 +70,19 @@
       words: ['folk', 'acoustic', 'country', 'bluegrass', '民谣', '乡村', '木吉他', '弹唱'],
     },
     {
-      id: 'ambient', label: '氛围', planet: '云海星球',
+      id: 'ambient', label: '氛围', planet: '极光星球',
       words: ['ambient', 'chill', 'chillout', 'lofi', 'sleep', 'relax', 'calm', 'meditation', 'dreamy', 'liminal', 'peace',
         'nostalgia', 'doomer',
         '氛围', '助眠', '睡眠', '安眠', '睡前', '冥想', '脑波', '白噪', '自然音', '治愈', '放松', '轻音乐', '纯音乐',
         '空灵', '缥缈', '学习', '专注', '起床'],
     },
     {
-      id: 'anime', label: '日系', planet: '糖果星球',
+      id: 'anime', label: '日系', planet: '樱花星球',
       words: ['anime', 'acg', 'vocaloid', 'touhou', 'jpop', 'jmusic', 'japan', 'japanese', 'kawaii', 'shibuya', 'citypop',
         '二次元', '动漫', '动画', '番剧', '初音', '东方', '原曲', '术力口', '日系', '日语', '中二'],
     },
     {
-      id: 'hiphop', label: '说唱', planet: '沙漠星球',
+      id: 'hiphop', label: '说唱', planet: '金链星球',
       words: ['hiphop', 'rap', 'trap', 'rnb', '说唱', '嘻哈', '饶舌'],
     },
     {

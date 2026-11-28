@@ -1,5 +1,7 @@
-// 歌单星图的星球着色器：星球表面全部现算，不用贴图。
+// 歌单星图的着色器：星球表面全部现算，不用贴图。
 // 一种音乐风格对应一种星球（uType），同风格的星球靠 uSeed 长得各不相同。
+// 每种星球有一个一眼认得出的点子（五线谱环、黑胶唱片、频谱、金链子……），
+// 点子里要用到的环、碎石、树这些东西由 galaxy-view.js 摆，这里只管它们怎么上色。
 ;(function (root) {
   'use strict'
 
@@ -83,7 +85,7 @@
     }
   `
 
-  // 星球按真实天体的样子画：颜色压着不艳，光从侧面打过来、有明暗交界，背光面是黑的。
+  // 星球本体：颜色压着不艳，光从侧面打过来、有明暗交界，背光面是暗的。
   const PLANET_FRAGMENT = `
     uniform int uType;
     uniform float uSeed;
@@ -93,7 +95,6 @@
     uniform float uDim;
     uniform vec3 uLightDir;
     uniform vec3 uAtmo;
-    uniform mat4 modelMatrix;
     varying vec3 vObj;
     varying vec3 vNormalW;
     varying vec3 vPosW;
@@ -111,33 +112,39 @@
       return fbm(vec3(q.x * 0.35, p.y * freq + warp * turbulence, q.z * 0.35));
     }
 
-    // bump：把这一点的朝向掰歪多少（星球自己的坐标里），只有切面的水晶星球用
-    void surface(in vec3 p, out vec3 col, out vec3 emi, out float spec, out vec3 bump) {
+    // 夜里亮的灯：凑近了是一盏一盏的，离远了小于一个像素会闪，换成一片均匀的微光
+    float lamps(vec3 q, float density, out float id) {
+      vec3 g = q * 34.0;
+      id = hash(floor(g));
+      float lamp = step(0.72, id) * smoothstep(0.42, 0.12, length(fract(g) - 0.5));
+      return mix(density * 0.5, lamp * density * 1.7, uDetail);
+    }
+
+    // night：这颗星球自己发的光有多少只在背光面亮（城市灯是晚上才亮的）
+    void surface(in vec3 p, out vec3 col, out vec3 emi, out float spec, out float night) {
       vec3 q = p + vec3(uSeed * 1.37, uSeed * 0.71, uSeed * 2.13);
       emi = vec3(0.0);
-      bump = vec3(0.0);
       spec = 0.05;
+      night = 0.0;
 
       if (uType == 1) {
-        // 古典 · 冰环星球：灰白偏蓝的冰巨星，淡淡的云带，两极更白（样子参考土星）
-        float b = bands(p, q, 5.0, 0.9);
-        col = mix(vec3(0.50, 0.57, 0.68), vec3(0.84, 0.86, 0.88), smoothstep(0.32, 0.68, b));
-        col = mix(col, vec3(0.72, 0.69, 0.62), smoothstep(0.52, 0.74, fbm(q * 1.4)) * 0.4);
-        col = mix(col, vec3(0.92, 0.94, 0.96), smoothstep(0.78, 0.95, abs(p.y)));
-        spec = 0.12;
+        // 古典 · 五线谱星球：白瓷一样的星球，灰蓝的大理石纹里嵌着几道金线
+        float m = fbm(q * 2.2 + fbm(q * 1.1) * 1.8);
+        col = mix(vec3(0.74, 0.75, 0.79), vec3(0.94, 0.93, 0.90), smoothstep(0.3, 0.7, m));
+        col = mix(col, vec3(0.50, 0.54, 0.64), (1.0 - smoothstep(0.0, 0.04, abs(m - 0.5))) * 0.55);
+        float gold = 1.0 - smoothstep(0.0, 0.014, abs(fbm(q * 1.6 + 7.0) - 0.5));
+        col = mix(col, vec3(0.84, 0.65, 0.30), gold * 0.85 * uDetail);
+        spec = 0.35;
       } else if (uType == 2) {
-        // 爵士 · 气态星球：米色和棕色的云带慢慢流动，带一个风暴眼（样子参考木星）
+        // 爵士 · 唱片星球：星球是唱片中间那张标，琥珀色的云带慢慢转
         float b = bands(p, q, 7.0, 1.6);
         float fine = fbm(vec3(q.x * 0.5, p.y * 22.0, q.z * 0.5));
-        col = mix(vec3(0.40, 0.27, 0.20), vec3(0.70, 0.54, 0.39), smoothstep(0.30, 0.50, b));
-        col = mix(col, vec3(0.87, 0.79, 0.66), smoothstep(0.50, 0.70, b));
+        col = mix(vec3(0.45, 0.22, 0.14), vec3(0.76, 0.50, 0.28), smoothstep(0.30, 0.50, b));
+        col = mix(col, vec3(0.90, 0.78, 0.58), smoothstep(0.50, 0.70, b));
         col *= 0.9 + 0.3 * (fine - 0.5);
-        vec3 eye = normalize(vec3(cos(uSeed), -0.28, sin(uSeed)));
-        float d = length((p - eye) * vec3(1.0, 2.4, 1.0));
-        col = mix(col, vec3(0.60, 0.29, 0.19), smoothstep(0.2, 0.09, d) * 0.75);
         spec = 0.06;
       } else if (uType == 3) {
-        // 摇滚 · 熔岩星球：黑色玄武岩，只有几片地方裂开、露出发红的岩浆
+        // 摇滚 · 碎裂星球：黑色玄武岩，几片地方裂开、露出发红的岩浆
         float n = fbm(q * 2.6);
         vec3 v = voronoi(q * 2.2 + (fbm(q * 3.0 + 5.0) - 0.5) * 1.4);
         float zone = smoothstep(0.34, 0.56, fbm(q * 1.2 + 9.0));
@@ -150,77 +157,72 @@
         emi = mix(vec3(0.85, 0.16, 0.02), vec3(1.0, 0.62, 0.22), heat * heat) * heat * pulse * 1.25;
         spec = 0.1;
       } else if (uType == 4) {
-        // 电子 · 霓虹星球：一颗暗色的星球，背光面亮着成片的城市灯
+        // 电子 · 频谱星球：一颗暗色的星球，背光面亮着成片的城市灯
         float land = smoothstep(0.46, 0.60, fbm(q * 2.4));
         col = vec3(0.05, 0.07, 0.12) + vec3(0.07, 0.09, 0.14) * fbm(q * 3.0) + vec3(0.03, 0.04, 0.05) * land;
-        vec3 g = q * 34.0;
-        vec3 cell = floor(g);
-        float h = hash(cell);
-        float lamp = step(0.72, h) * smoothstep(0.42, 0.12, length(fract(g) - 0.5));
-        float density = land * smoothstep(0.35, 0.75, fbm(q * 6.0 + 3.0));
-        // 离得远时一盏盏灯小于一个像素，会闪：换成一片均匀的微光
-        float lights = mix(density * 0.55, lamp * density * 1.7, uDetail);
+        float id;
+        float lights = lamps(q, land * smoothstep(0.35, 0.75, fbm(q * 6.0 + 3.0)), id);
         vec3 tint = mix(vec3(0.25, 0.85, 1.0), vec3(0.95, 0.35, 0.85), smoothstep(0.40, 0.65, fbm(q * 1.1 + 20.0)));
-        emi = tint * lights * (0.85 + 0.15 * sin(uTime * (0.8 + h * 1.5) + h * 40.0));
+        emi = tint * lights * (0.85 + 0.15 * sin(uTime * (0.8 + id * 1.5) + id * 40.0));
+        night = 0.8;
         spec = 0.3;
       } else if (uType == 5) {
-        // 民谣 · 森林星球：大片深绿的陆地，零星的海，薄云
+        // 民谣 · 森林星球：大片深绿的陆地，零星的海，薄云（树是真长出来的，见 galaxy-view.js）
         float h = fbm(q * 2.1);
         float land = smoothstep(0.44, 0.47, h);
-        vec3 sea = mix(vec3(0.03, 0.09, 0.18), vec3(0.07, 0.22, 0.30), smoothstep(0.28, 0.44, h));
-        vec3 ground = mix(vec3(0.10, 0.22, 0.11), vec3(0.28, 0.36, 0.17), smoothstep(0.47, 0.60, h));
-        ground = mix(ground, vec3(0.36, 0.31, 0.24), smoothstep(0.62, 0.72, h));
+        vec3 sea = mix(vec3(0.03, 0.10, 0.20), vec3(0.08, 0.26, 0.34), smoothstep(0.28, 0.44, h));
+        vec3 ground = mix(vec3(0.13, 0.27, 0.12), vec3(0.34, 0.42, 0.18), smoothstep(0.47, 0.60, h));
+        ground = mix(ground, vec3(0.40, 0.33, 0.24), smoothstep(0.62, 0.72, h));
         col = mix(sea, ground, land);
-        float cloud = smoothstep(0.58, 0.74, fbm(q * 3.3 + vec3(uTime * 0.012, 0.0, 7.0)));
-        col = mix(col, vec3(0.90), cloud * 0.55);
+        float cloud = smoothstep(0.60, 0.76, fbm(q * 3.3 + vec3(uTime * 0.012, 0.0, 7.0)));
+        col = mix(col, vec3(0.90), cloud * 0.45);
         spec = 0.4 * (1.0 - land);
       } else if (uType == 6) {
-        // 氛围 · 云海星球：整颗裹在灰蓝色的云里，云带很淡（样子参考海王星）
+        // 氛围 · 极光星球：整颗裹在灰蓝色的雾里，两极顶着极光
         float b = bands(p, q, 3.2, 2.2);
         float w = fbm(q * 2.0 + b * 1.5 + vec3(0.0, uTime * 0.008, 0.0));
-        col = mix(vec3(0.22, 0.28, 0.44), vec3(0.52, 0.58, 0.73), smoothstep(0.3, 0.7, w));
-        col = mix(col, vec3(0.76, 0.78, 0.84), smoothstep(0.62, 0.85, w) * 0.55);
-        col = mix(col, vec3(0.34, 0.48, 0.55), smoothstep(0.5, 0.75, b) * 0.3);
+        col = mix(vec3(0.16, 0.21, 0.36), vec3(0.42, 0.49, 0.66), smoothstep(0.3, 0.7, w));
+        col = mix(col, vec3(0.70, 0.74, 0.82), smoothstep(0.62, 0.85, w) * 0.5);
+        col = mix(col, vec3(0.26, 0.46, 0.50), smoothstep(0.5, 0.75, b) * 0.35);
         spec = 0.08;
       } else if (uType == 7) {
-        // 日系 · 糖果星球：粉色和奶白色云带的气态星球，夹一点薄荷色
+        // 日系 · 樱花星球：粉色和奶白色的云带，外面飘着一圈花瓣
         float b = bands(p, q, 6.0, 1.3);
         float fine = fbm(vec3(q.x * 0.5, p.y * 20.0, q.z * 0.5));
-        col = mix(vec3(0.62, 0.37, 0.49), vec3(0.86, 0.60, 0.66), smoothstep(0.30, 0.48, b));
-        col = mix(col, vec3(0.94, 0.86, 0.83), smoothstep(0.50, 0.66, b));
-        col = mix(col, vec3(0.66, 0.80, 0.78), smoothstep(0.70, 0.80, b) * 0.5);
+        col = mix(vec3(0.66, 0.38, 0.50), vec3(0.90, 0.62, 0.69), smoothstep(0.30, 0.48, b));
+        col = mix(col, vec3(0.96, 0.88, 0.85), smoothstep(0.50, 0.66, b));
         col *= 0.92 + 0.24 * (fine - 0.5);
         spec = 0.08;
       } else if (uType == 8) {
-        // 说唱 · 沙漠星球：红褐色的沙地、深色峡谷、小小的极冠（样子参考火星）
+        // 说唱 · 金链星球：红褐色的沙地和深色峡谷，脖子上挂着一条金链子
         float n = fbm(q * 2.4);
         float dunes = sin((q.x * 1.3 + q.y * 2.1 + q.z * 0.7) * 9.0 + n * 7.0) * 0.5 + 0.5;
-        col = mix(vec3(0.42, 0.23, 0.14), vec3(0.74, 0.55, 0.38), smoothstep(0.25, 0.75, n));
+        col = mix(vec3(0.36, 0.20, 0.14), vec3(0.66, 0.46, 0.32), smoothstep(0.25, 0.75, n));
         col *= 0.9 + 0.1 * dunes;
         float ridge = 1.0 - abs(fbm(q * 1.5 + 3.0) * 2.0 - 1.0);
-        col = mix(col, vec3(0.26, 0.13, 0.08), smoothstep(0.9, 0.98, ridge) * 0.7);
-        col = mix(col, vec3(0.88, 0.86, 0.84), smoothstep(0.88, 0.96, abs(p.y) + (n - 0.5) * 0.2) * 0.85);
+        col = mix(col, vec3(0.20, 0.10, 0.07), smoothstep(0.9, 0.98, ridge) * 0.7);
         spec = 0.04;
       } else if (uType == 9) {
-        // 流行 · 海陆星球：深蓝的大洋、陆地、白色冰盖和云（样子参考地球）
+        // 流行 · 海陆星球：深蓝的大洋、陆地、冰盖和云，夜里陆地上亮着灯，带着小月亮
         float h = fbm(q * 1.8);
         float land = smoothstep(0.53, 0.56, h);
-        vec3 sea = mix(vec3(0.02, 0.07, 0.22), vec3(0.05, 0.24, 0.42), smoothstep(0.38, 0.53, h));
-        vec3 ground = mix(vec3(0.52, 0.47, 0.33), vec3(0.17, 0.32, 0.17), smoothstep(0.56, 0.64, h));
+        vec3 sea = mix(vec3(0.02, 0.08, 0.26), vec3(0.06, 0.28, 0.48), smoothstep(0.38, 0.53, h));
+        vec3 ground = mix(vec3(0.54, 0.48, 0.33), vec3(0.18, 0.36, 0.18), smoothstep(0.56, 0.64, h));
         ground = mix(ground, vec3(0.34, 0.29, 0.22), smoothstep(0.68, 0.80, h));
         col = mix(sea, ground, land);
         col = mix(col, vec3(0.93), smoothstep(0.82, 0.92, abs(p.y) + (h - 0.5) * 0.3));
         float cloud = smoothstep(0.55, 0.72, fbm(q * 2.6 + fbm(q * 1.3) * 1.6 + vec3(uTime * 0.015, 0.0, 0.0)));
         col = mix(col, vec3(0.93), cloud * 0.7);
+        float id;
+        emi = vec3(1.0, 0.76, 0.42) * lamps(q, land * (1.0 - cloud) * smoothstep(0.40, 0.70, fbm(q * 5.0 + 3.0)), id) * 0.8;
+        night = 1.0;
         spec = 0.55 * (1.0 - land);
       } else if (uType == 10) {
-        // 原声 · 水晶星球：像一颗切过面的宝石。每个切面朝向不同，受光就一块亮一块暗，不画棱线
-        vec3 v = voronoi(q * 2.3);
-        bump = (vec3(v.z, fract(v.z * 17.3), fract(v.z * 71.7)) - 0.5) * 0.38;
-        float n = fbm(q * 1.4);
-        col = mix(vec3(0.14, 0.14, 0.32), vec3(0.34, 0.30, 0.56), smoothstep(0.3, 0.7, n));
-        col = mix(col, vec3(0.40, 0.55, 0.72), smoothstep(0.7, 1.0, v.z) * 0.4);
-        spec = 0.35;
+        // 原声 · 水晶星球：深靛色的岩石星球，地表长着一簇簇发光的水晶（水晶见 galaxy-view.js）
+        float n = fbm(q * 2.6);
+        col = mix(vec3(0.09, 0.09, 0.19), vec3(0.25, 0.23, 0.42), smoothstep(0.25, 0.8, n));
+        col = mix(col, vec3(0.20, 0.36, 0.46), smoothstep(0.62, 0.80, fbm(q * 1.4 + 4.0)) * 0.5);
+        spec = 0.3;
       } else {
         // 认不出风格 · 荒月：灰色，带陨石坑
         float n = fbm(q * 3.0);
@@ -233,25 +235,22 @@
     void main() {
       vec3 col;
       vec3 emi;
-      vec3 bump;
       float spec;
-      surface(normalize(vObj), col, emi, spec, bump);
+      float night;
+      surface(normalize(vObj), col, emi, spec, night);
       // 同风格的星球：色相只偏一点点，明暗各不相同
       float tint = (fract(uSeed * 0.618) - 0.5) * 0.24;
       col = max(hueShift(col, tint), 0.0) * (0.88 + 0.24 * fract(uSeed * 0.377));
       emi = max(hueShift(emi, tint), 0.0);
 
-      vec3 smoothN = normalize(vNormalW);
-      vec3 N = normalize(smoothN + mat3(modelMatrix) * bump / length(modelMatrix[0].xyz));
+      vec3 N = normalize(vNormalW);
       vec3 V = normalize(cameraPosition - vPosW);
       vec3 L = normalize(uLightDir);
-      // 切面只改明暗的深浅；哪边是白天、哪边是黑夜还是按球面算
-      float ndl = dot(N, L) * smoothstep(-0.25, 0.2, dot(smoothN, L)) - (1.0 - smoothstep(-0.25, 0.2, dot(smoothN, L)));
+      float ndl = dot(N, L);
       float diffuse = smoothstep(-0.1, 0.55, ndl);
-      // 城市灯是晚上才亮的
-      if (uType == 4) emi *= 1.0 - 0.8 * diffuse;
+      emi *= 1.0 - night * diffuse;
       float highlight = pow(max(dot(N, normalize(L + V)), 0.0), 48.0) * spec * smoothstep(0.0, 0.2, ndl);
-      float fresnel = pow(1.0 - max(dot(smoothN, V), 0.0), 3.0);
+      float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.0);
 
       // 远看背光面是全黑的；凑近了要在上面找歌，给背光面留一点底光
       float fill = mix(0.03, 0.15, uDetail);
@@ -303,34 +302,136 @@
     }
   `
 
-  // 星环：按半径分出一道道明暗，中间留一条缝
+  // 绕着星球的一圈平面：uMode 1 是五线谱（五条细线），2 是黑胶唱片（细密的纹路 + 一道跟着光走的反光）
   const RING_VERTEX = `
+    uniform vec3 uLightDir;
     varying float vRadius;
+    varying vec2 vPos;
+    varying vec3 vLightLocal;
     void main() {
       vRadius = length(position.xy);
+      vPos = position.xy;
+      vLightLocal = uLightDir * mat3(modelMatrix);
       gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
     }
   `
   const RING_FRAGMENT = `
-    uniform float uSeed;
+    uniform int uMode;
     uniform float uDim;
     uniform float uInner;
     uniform float uOuter;
     varying float vRadius;
+    varying vec2 vPos;
+    varying vec3 vLightLocal;
+    void main() {
+      float t = (vRadius - uInner) / (uOuter - uInner);
+      if (t < 0.0 || t > 1.0) discard;
+      // 一个像素在环上占多宽：线比像素还细时加粗并调淡，离远了不闪
+      float aa = fwidth(t) + 0.0001;
+      vec3 color;
+      float alpha;
+      if (uMode == 1) {
+        float line = 0.0;
+        for (int i = 0; i < 5; i++) {
+          float center = 0.1 + 0.2 * float(i);
+          float width = max(0.02, aa * 1.2);
+          line += (1.0 - smoothstep(width * 0.5, width, abs(t - center))) * min(1.0, 0.02 / aa + 0.3);
+        }
+        color = vec3(0.93, 0.87, 0.74);
+        alpha = clamp(line, 0.0, 1.0) * 0.85;
+      } else {
+        float groove = mix(0.5, 0.5 + 0.5 * sin(t * 300.0), clamp(0.01 / aa, 0.0, 1.0));
+        // 曲目之间那几道光面的空槽
+        float gap = min(smoothstep(0.004, 0.012, abs(t - 0.36)), smoothstep(0.004, 0.012, abs(t - 0.7)));
+        float sheen = pow(abs(cos(atan(vPos.y, vPos.x) - atan(vLightLocal.y, vLightLocal.x))), 22.0);
+        color = vec3(0.05, 0.05, 0.06) + vec3(0.045) * groove * gap + vec3(0.06) * (1.0 - gap)
+          + vec3(0.62, 0.56, 0.46) * sheen * (0.3 + 0.7 * groove);
+        alpha = smoothstep(0.0, aa * 2.0, t) * smoothstep(1.0, 1.0 - aa * 2.0, t) * 0.97;
+      }
+      gl_FragColor = vec4(color * uDim, alpha);
+    }
+  `
+
+  // 星球身上的小东西（碎石、频谱柱、树、水晶、金链子、花瓣、音符、月亮）：
+  // 很多个共用一个模型、各有各的位置和颜色。uPulse 让每一个沿自己的长轴一伸一缩（频谱柱在跳）
+  const FEATURE_VERTEX = `
+    uniform float uTime;
+    uniform float uSeed;
+    uniform float uPulse;
+    varying vec3 vNormalW;
+    varying vec3 vPosW;
+    varying vec3 vTint;
+    void main() {
+      vec3 p = position;
+      mat4 m = modelMatrix;
+      vTint = vec3(1.0);
+      #ifdef USE_INSTANCING
+        float phase = fract(float(gl_InstanceID) * 0.618034 + uSeed);
+        float beat = (0.5 + 0.5 * sin(uTime * (2.2 + phase * 3.5) + phase * 40.0)) * (0.6 + 0.4 * sin(uTime * 0.7 + phase * 9.0));
+        p.y *= 1.0 + uPulse * beat;
+        m = modelMatrix * instanceMatrix;
+      #endif
+      #ifdef USE_INSTANCING_COLOR
+        vTint = instanceColor;
+      #endif
+      vNormalW = normalize(mat3(m) * normal);
+      vec4 world = m * vec4(p, 1.0);
+      vPosW = world.xyz;
+      gl_Position = projectionMatrix * viewMatrix * world;
+    }
+  `
+  const FEATURE_FRAGMENT = `
+    uniform vec3 uColor;
+    uniform vec3 uEmissive;
+    uniform float uSpec;
+    uniform float uFlat;
+    uniform float uDim;
+    uniform vec3 uLightDir;
+    varying vec3 vNormalW;
+    varying vec3 vPosW;
+    varying vec3 vTint;
+    void main() {
+      // uFlat：按一个个平面上光（石头、水晶、树要有棱角），否则是圆滑的
+      vec3 N = uFlat > 0.5 ? normalize(cross(dFdx(vPosW), dFdy(vPosW))) : normalize(vNormalW);
+      vec3 V = normalize(cameraPosition - vPosW);
+      if (dot(N, V) < 0.0) N = -N;
+      vec3 L = normalize(uLightDir);
+      float ndl = dot(N, L);
+      float diffuse = smoothstep(-0.1, 0.6, ndl);
+      float highlight = pow(max(dot(N, normalize(L + V)), 0.0), 36.0) * uSpec * step(0.0, ndl);
+      vec3 base = uColor * vTint;
+      vec3 color = base * (0.07 + diffuse) + mix(vec3(1.0), base, 0.6) * highlight + uEmissive * vTint;
+      gl_FragColor = vec4(color * uDim, 1.0);
+    }
+  `
+
+  // 极光：立在星球两极上的一圈光幕，一条条竖纹慢慢漂
+  const AURORA_VERTEX = `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `
+  const AURORA_FRAGMENT = `
+    uniform float uTime;
+    uniform float uSeed;
+    uniform float uDim;
+    varying vec2 vUv;
     float hash1(float n) { return fract(sin(n) * 43758.5453); }
-    float noise1(float x) {
+    // 绕一圈首尾接得上的噪声
+    float loop(float x, float period) {
       float i = floor(x);
       float f = fract(x);
       f = f * f * (3.0 - 2.0 * f);
-      return mix(hash1(i), hash1(i + 1.0), f);
+      return mix(hash1(mod(i, period) + uSeed), hash1(mod(i + 1.0, period) + uSeed), f);
     }
     void main() {
-      float t = (vRadius - uInner) / (uOuter - uInner);
-      float bands = noise1(t * 16.0 + uSeed) * 0.6 + noise1(t * 53.0 + uSeed * 3.0) * 0.4;
-      float alpha = smoothstep(0.0, 0.06, t) * smoothstep(1.0, 0.88, t) * (0.12 + 0.55 * bands);
-      alpha *= smoothstep(0.0, 0.035, abs(t - 0.56));
-      vec3 color = mix(vec3(0.55, 0.74, 0.95), vec3(1.0), bands);
-      gl_FragColor = vec4(color * uDim, alpha);
+      float n = loop(vUv.x * 40.0 + uTime * 0.09, 40.0) * 0.6 + loop(vUv.x * 110.0 - uTime * 0.15, 110.0) * 0.4;
+      float curtain = 0.25 + 0.75 * smoothstep(0.25, 0.75, n);
+      float fade = smoothstep(0.0, 0.1, vUv.y) * pow(1.0 - vUv.y, 1.5);
+      vec3 color = mix(vec3(0.22, 0.90, 0.66), vec3(0.50, 0.36, 0.95), vUv.y);
+      gl_FragColor = vec4(color * curtain * fade * uDim * 0.85, 1.0);
     }
   `
 
@@ -380,6 +481,10 @@
     HALO_FRAGMENT,
     RING_VERTEX,
     RING_FRAGMENT,
+    FEATURE_VERTEX,
+    FEATURE_FRAGMENT,
+    AURORA_VERTEX,
+    AURORA_FRAGMENT,
     STAR_VERTEX,
     STAR_FRAGMENT,
     SPOT_VERTEX,
