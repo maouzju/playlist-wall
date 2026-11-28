@@ -40,6 +40,13 @@
   const SPOT_CORE_RATIO = 0.42
   const POINTER_ACTIVE_MS = 320
   const BACKGROUND_FRAME_MS = 95
+  // 未知星球（推荐来的、还没收藏的歌单）整体压暗，像还没被照亮
+  const GUEST_DIM = 0.7
+  // 卫星（相似但还没收进歌单的歌）：离远了也至少画这么大；星球在屏幕上小于这个半径时不让点
+  const MOON_MIN_PX = 2.2
+  const MOON_PICK_MIN_RADIUS = 10
+  const MOON_ORBIT_INNER = 2.1
+  const MOON_ORBIT_OUTER = 2.6
 
   const clamp = (value, min, max) => Math.min(max, Math.max(min, value))
   const clamp01 = (value) => clamp(value, 0, 1)
@@ -98,6 +105,8 @@
     let cameraAnimation = null
     let hoverId = null
     let hoverSpot = null
+    let hoverMoon = null
+    let moonData = new Map()
     // 鼠标在哪颗星球的哪个位置：那一小片的地点会被照亮
     const spotlight = { nodeId: null, x: 0, y: 0 }
     let lastPointerPosition = null
@@ -502,6 +511,7 @@
       cameraTouched = true
       spotlight.nodeId = null
       hoverSpot = null
+      hoverMoon = null
       setHover(null)
       // 默认从现在这个角度飞过去；这颗星球正在播的话，转到正在播的那首歌朝着镜头
       const desired = orbitDirection(cam.yaw, cam.pitch, new THREE.Vector3())
@@ -842,7 +852,8 @@
       const haloScale = styleId === 'unknown' ? 1.03 : HALO_SCALE
 
       const group = new THREE.Group()
-      const ringed = RINGED_STYLES.has(styleId)
+      // 未知星球先不长风格的道具：收藏了才显形
+      const ringed = !node.guest && RINGED_STYLES.has(styleId)
       group.rotation.set(ringed ? 0.28 + randomB * 0.3 : (randomB - 0.5) * 0.5, 0, (randomA - 0.5) * 0.9)
 
       const material = new THREE.ShaderMaterial({
@@ -887,7 +898,7 @@
       node.material = material
       node.halo = halo
       node.ringed = ringed
-      node.features = buildFeatures(node, styleId, hash, seed, material.uniforms.uDim)
+      node.features = buildFeatures(node, node.guest ? 'guest' : styleId, hash, seed, material.uniforms.uDim)
       node.disposables = [material, haloMaterial, ...node.features.materials]
       node.spin = (0.035 + randomB * 0.05) * (styleId === 'jazz' ? 1.8 : 1) * (randomA > 0.5 ? 1 : -1)
       node.spinFactor = 1
@@ -899,10 +910,153 @@
       node.spotY = 0
       node.screen = { x: 0, y: 0, depth: 1, radius: 0 }
       node.worldQuaternion = new THREE.Quaternion()
+      node.moons = null
+      syncNodeMoons(node)
+    }
+
+    // ---------- 卫星 ----------
+    // 绕着星球转的小卫星 = 跟这张歌单相似、但还没收进来的歌。
+    // 轨道面接近水平、不跟着星球歪：飞到星球跟前时它们在星球左右两侧转，不会转出画面，也不会穿过星球腰上的环。
+
+    function setMoons(next) {
+      moonData = next instanceof Map ? next : new Map()
+      for (const node of nodes.values()) syncNodeMoons(node)
+      if (hoverMoon && !findMoon(hoverMoon.playlistId, hoverMoon.trackId)) hoverMoon = null
+      requestFrame()
+    }
+
+    function findMoon(playlistId, trackId) {
+      const node = nodes.get(playlistId)
+      const item = node && node.moons ? node.moons.items.find((moon) => moon.track.id === trackId) : null
+      return item ? { node, item } : null
+    }
+
+    function disposeMoons(node) {
+      if (!node.moons) return
+      scene.remove(node.moons.mesh)
+      node.moons.mesh.dispose()
+      node.moons.material.dispose()
+      node.moons = null
+    }
+
+    function syncNodeMoons(node) {
+      const tracks = node.guest ? [] : (moonData.get(node.id) || [])
+      const key = tracks.map((track) => track.id).join(',')
+      if (node.moons && node.moons.key === key) {
+        node.moons.items.forEach((item, index) => { item.track = tracks[index] })
+        return
+      }
+      disposeMoons(node)
+      if (!tracks.length) return
+
+      const random = createRandom(hashId(node.id) ^ 0x9e3779b9)
+      const between = (min, max) => min + (max - min) * random()
+      const material = new THREE.ShaderMaterial({
+        uniforms: {
+          uColor: { value: new THREE.Vector3(0.6, 0.6, 0.64) },
+          uEmissive: { value: new THREE.Vector3(0, 0, 0) },
+          uSpec: { value: 0.03 },
+          uFlat: { value: 0 },
+          uPulse: { value: 0 },
+          uSeed: { value: 0 },
+          uTime: shared.uTime,
+          uLightDir: shared.uLightDir,
+          uDim: node.material.uniforms.uDim,
+        },
+        vertexShader: shaders.FEATURE_VERTEX,
+        fragmentShader: shaders.FEATURE_FRAGMENT,
+      })
+      const mesh = new THREE.InstancedMesh(featureGeometry.ball, material, tracks.length)
+      mesh.frustumCulled = false
+      const tiltX = between(-0.3, 0.3)
+      const tiltZ = between(-0.3, 0.3)
+      const turn = random() < 0.5 ? 1 : -1
+      const items = tracks.map((track, index) => {
+        const orbit = tracks.length > 1
+          ? MOON_ORBIT_INNER + ((MOON_ORBIT_OUTER - MOON_ORBIT_INNER) * index) / (tracks.length - 1)
+          : (MOON_ORBIT_INNER + MOON_ORBIT_OUTER) / 2
+        const shade = between(0.82, 1.12)
+        mesh.setColorAt(index, featureColor.setRGB(shade, shade * 0.98, shade * 0.95))
+        return {
+          track,
+          orbit,
+          phase: (index / tracks.length) * Math.PI * 2 + between(-0.7, 0.7),
+          // 外圈的转得慢
+          speed: (0.17 * turn) / Math.pow(orbit / MOON_ORBIT_INNER, 1.5),
+          size: 0.06 * between(0.85, 1.2),
+          basis: new THREE.Quaternion().setFromEuler(new THREE.Euler(tiltX + between(-0.1, 0.1), 0, tiltZ + between(-0.1, 0.1))),
+          local: new THREE.Vector3(),
+          world: new THREE.Vector3(),
+          worldRadius: 0,
+          crossing: 1,
+          screen: { x: 0, y: 0, depth: 0, radius: 0 },
+        }
+      })
+      scene.add(mesh)
+      node.moons = { key, mesh, material, items, angle: 0, hold: 1 }
+    }
+
+    function updateMoons(node, dt) {
+      const moons = node.moons
+      const scale = node.r * (0.3 + 0.7 * node.appear)
+      moons.mesh.position.set(node.cx, node.cy, node.cz)
+      moons.mesh.scale.setScalar(scale)
+      // 凑近了转慢一点；鼠标指着其中一颗时全停下，好点
+      const holdTarget = hoverMoon && hoverMoon.playlistId === node.id ? 0 : 0.35 + 0.65 * node.spinFactor
+      moons.hold += (holdTarget - moons.hold) * Math.min(1, dt * 6)
+      moons.angle += dt * moons.hold
+      const depth = Math.max(node.screen.depth, camera.near)
+      const minSize = (MOON_MIN_PX * uiScale * worldPerPixel(depth)) / scale
+      moons.items.forEach((item, index) => {
+        const angle = item.phase + moons.angle * item.speed
+        item.local.set(Math.cos(angle) * item.orbit, 0, Math.sin(angle) * item.orbit).applyQuaternion(item.basis)
+        item.world.copy(item.local).multiplyScalar(scale).add(moons.mesh.position)
+        projectPoint(item.world, item.screen)
+        // 转到星球和镜头中间时会像个黑球糊在星球脸上：滑进星球轮廓就缩没，滑出去再长回来
+        const crossing = item.screen.depth < node.screen.depth
+          ? smoothstep(0.92, 1.18, Math.hypot(item.screen.x - node.screen.x, item.screen.y - node.screen.y) / Math.max(node.screen.radius, 1))
+          : 1
+        item.crossing = crossing
+        const size = Math.max(Math.max(item.size, minSize) * crossing, 1e-4)
+        moons.mesh.setMatrixAt(index, m1.makeScale(size, size, size).setPosition(item.local))
+        item.worldRadius = size * scale
+        item.screen.radius = item.screen.depth > camera.near ? item.worldRadius / worldPerPixel(item.screen.depth) : 0
+      })
+      moons.mesh.instanceMatrix.needsUpdate = true
+    }
+
+    // 这颗卫星是不是被哪颗更靠前的星球（包括它自己绕的那颗）挡住了
+    function isMoonHidden(item) {
+      const { x, y, depth } = item.screen
+      if (depth <= camera.near || item.crossing < 0.5) return true
+      for (const other of nodes.values()) {
+        if (other.screen.depth <= camera.near || other.screen.depth >= depth) continue
+        if (Math.hypot(other.screen.x - x, other.screen.y - y) < other.screen.radius) return true
+      }
+      return false
+    }
+
+    function pickMoon(clientX, clientY) {
+      const { x, y } = toLocal(clientX, clientY)
+      let best = null
+      let bestDistance = Infinity
+      for (const node of nodes.values()) {
+        if (!node.moons || node.screen.depth <= camera.near || node.screen.radius < MOON_PICK_MIN_RADIUS) continue
+        if (Math.hypot(node.screen.x - x, node.screen.y - y) > node.screen.radius * (MOON_ORBIT_OUTER + 0.5) + 24) continue
+        for (const item of node.moons.items) {
+          const distance = Math.hypot(item.screen.x - x, item.screen.y - y)
+          if (distance > Math.max(item.screen.radius, 5 * uiScale) + 4 || distance >= bestDistance) continue
+          if (isMoonHidden(item)) continue
+          best = { playlistId: node.id, trackId: item.track.id }
+          bestDistance = distance
+        }
+      }
+      return best
     }
 
     function disposePlanet(node) {
       disposeSpots(node.id)
+      disposeMoons(node)
       if (node.group) scene.remove(node.group)
       for (const mesh of node.features?.meshes || []) mesh.dispose()
       for (const material of node.disposables || []) material.dispose()
@@ -915,7 +1069,11 @@
       for (const item of galaxy.nodes || []) {
         seen.add(item.id)
         const existing = nodes.get(item.id)
-        if (existing && (existing.style?.id || 'unknown') === (item.style?.id || 'unknown')) {
+        if (
+          existing
+          && (existing.style?.id || 'unknown') === (item.style?.id || 'unknown')
+          && Boolean(existing.guest) === Boolean(item.guest)
+        ) {
           Object.assign(existing, item, {
             sx: existing.cx,
             sy: existing.cy,
@@ -960,6 +1118,7 @@
       links = (galaxy.links || []).filter((link) => nodes.has(link.a) && nodes.has(link.b))
       if (hoverId !== null && !nodes.has(hoverId)) setHover(null)
       hoverSpot = null
+      if (hoverMoon && !findMoon(hoverMoon.playlistId, hoverMoon.trackId)) hoverMoon = null
 
       if (animate) {
         moveAnimation = { start: performance.now() }
@@ -1194,7 +1353,18 @@
       const surface = getSurface(node)
       const index = surface.indexById.get(playback.trackId)
       const blend = index === undefined ? 0 : node.surfaceAlpha
-      if (blend > 0) {
+      const moon = index === undefined && node.moons
+        ? node.moons.items.find((item) => item.track.id === playback.trackId)
+        : null
+      if (moon) {
+        // 正在试听一颗卫星：飞船停在它背着星球的那一侧，跟着它一起转
+        const outward = v2.copy(moon.world).sub(center).normalize()
+        shipTarget.pos.copy(moon.world).addScaledVector(outward, moon.worldRadius + shipSize * 0.75)
+        shipTarget.up.copy(outward)
+        shipTarget.forward.addScaledVector(outward, -shipTarget.forward.dot(outward))
+        if (shipTarget.forward.lengthSq() < 1e-6) shipTarget.forward.copy(camRight)
+        shipTarget.forward.normalize()
+      } else if (blend > 0) {
         const spot = getSpotDirection(node, index, v2)
         v3.copy(center).addScaledVector(spot, node.r * 1.03 + shipSize * 0.6)
         shipTarget.pos.lerp(v3, blend)
@@ -1367,7 +1537,8 @@
         node.features.update(dt, playback.playing && playback.playlistId === node.id)
         const dimTarget = !focus || focus.has(node.id) ? 1 : DIM_LEVEL
         node.dim += (dimTarget - node.dim) * Math.min(1, dt * 12)
-        node.material.uniforms.uDim.value = node.dim * (0.25 + 0.75 * node.appear)
+        node.material.uniforms.uDim.value = node.dim * (0.25 + 0.75 * node.appear) * (node.guest ? GUEST_DIM : 1)
+        if (node.moons) updateMoons(node, dt)
         const radius = node.screen.radius
         node.material.uniforms.uOctaves.value = radius < 18 ? 2 : radius < 60 ? 3 : radius < 170 ? 4 : 5
         node.material.uniforms.uDetail.value = smoothstep(45, 150, radius)
@@ -1519,7 +1690,10 @@
       context.lineCap = 'round'
       context.lineJoin = 'round'
       for (const node of nodes.values()) {
-        if (node.surfaceAlpha > 0.02 && node.screen.depth > camera.near) drawSurfaceMarks(node, labels)
+        if (node.screen.depth <= camera.near) continue
+        if (node.surfaceAlpha > 0.02) drawSurfaceMarks(node, labels)
+        if (node.moons) drawMoonMarks(node, labels)
+        if (node.guest) drawGuestRing(node)
       }
 
       context.setLineDash([])
@@ -1574,7 +1748,7 @@
         if (!forced && radius < 4) continue
         const label = getLabel(node.name || '', maxLabelWidth)
         // 名字先放星球下面，被挡住就换到上面，两边都放不下才不写
-        const halo = radius * (node.ringed ? 0.22 : 0.05)
+        const halo = node.guest ? radius * 0.24 + 7 * scale : radius * (node.ringed ? 0.22 : 0.05)
         let rect = null
         let blocked = true
         for (const top of [y + radius + halo + 4, y - radius - halo - 3 - labelHeight]) {
@@ -1606,6 +1780,74 @@
       }
 
       drawNeighborChips()
+      context.globalAlpha = 1
+    }
+
+    // “还没收的”统一用虚线圈：未知星球外面一圈，卫星外面一小圈
+    function drawGuestRing(node) {
+      const { x, y, radius } = node.screen
+      if (isCovered(node, x, y)) return
+      const scale = uiScale
+      const near = smoothstep(SURFACE_START, SURFACE_FULL, radius)
+      const dash = (4 + 4 * near) * scale
+      context.globalAlpha = (0.62 - 0.3 * near) * (0.35 + 0.65 * node.dim) * node.appear
+      context.setLineDash([dash, dash * 1.25])
+      context.lineDashOffset = -((shared.uTime.value * 5 * scale) % (dash * 2.25))
+      context.strokeStyle = '#ffffff'
+      context.lineWidth = 1.2
+      context.beginPath()
+      context.arc(x, y, Math.max(radius, 3) * 1.2 + 4 * scale, 0, Math.PI * 2)
+      context.stroke()
+      context.setLineDash([])
+      context.lineDashOffset = 0
+      context.globalAlpha = 1
+    }
+
+    function drawMoonMarks(node, labels) {
+      const scale = uiScale
+      const near = smoothstep(34, 110, node.screen.radius)
+      const playingHere = node.id === playback.playlistId
+      const entered = node.id === enteredId
+      for (const item of node.moons.items) {
+        const playing = playingHere && item.track.id === playback.trackId
+        const hovered = Boolean(hoverMoon && hoverMoon.playlistId === node.id && hoverMoon.trackId === item.track.id)
+        if (!playing && !hovered && near < 0.02) continue
+        if (isMoonHidden(item)) continue
+        const { x, y, radius } = item.screen
+        if (x < -40 || x > viewport.width + 40 || y < -40 || y > viewport.height + 40) continue
+        const ring = radius + (4 + (playing || hovered ? 3 : 0)) * scale
+        context.beginPath()
+        context.arc(x, y, ring, 0, Math.PI * 2)
+        if (playing || hovered) {
+          context.setLineDash([])
+          context.globalAlpha = node.dim
+          context.strokeStyle = 'rgba(4, 5, 10, 0.8)'
+          context.lineWidth = 4
+          context.stroke()
+          context.strokeStyle = '#ffffff'
+          context.lineWidth = hovered ? 2 : 1.6
+          context.stroke()
+        } else {
+          context.setLineDash([3 * scale, 3.5 * scale])
+          context.globalAlpha = near * 0.6 * node.dim
+          context.strokeStyle = '#ffffff'
+          context.lineWidth = 1
+          context.stroke()
+          context.setLineDash([])
+        }
+        if (playing || hovered || entered) {
+          const full = playing || hovered
+          labels.push({
+            text: full && item.track.artist ? `${item.track.name} · ${item.track.artist}` : item.track.name,
+            x,
+            // 正在试听的那颗旁边停着飞船，名字往下多让一点
+            top: y + ring + 3 + (playing ? SHIP_PX * scale * 0.5 : 0),
+            maxWidth: Math.round((full ? 230 : 130) * scale),
+            forced: hovered,
+            alpha: node.dim * (full ? 1 : 0.75 * near),
+          })
+        }
+      }
       context.globalAlpha = 1
     }
 
@@ -1972,9 +2214,23 @@
       const chip = pickChip(clientX, clientY)
       if (chip) {
         hoverSpot = null
+        hoverMoon = null
         setHover(chip.id)
         overlay.style.cursor = 'pointer'
         return
+      }
+      const moon = pickMoon(clientX, clientY)
+      if (moon) {
+        hoverSpot = null
+        hoverMoon = moon
+        setHover(null)
+        overlay.style.cursor = 'pointer'
+        requestFrame()
+        return
+      }
+      if (hoverMoon) {
+        hoverMoon = null
+        requestFrame()
       }
       const node = pickNode(clientX, clientY)
       if (node && node.surfaceAlpha >= 0.6) {
@@ -2052,6 +2308,7 @@
       if (!pointer.dragging && Math.hypot(event.clientX - pointer.startX, event.clientY - pointer.startY) > DRAG_THRESHOLD) {
         pointer.dragging = true
         hoverSpot = null
+        hoverMoon = null
         spotlight.nodeId = null
         setHover(null)
         overlay.style.cursor = 'grabbing'
@@ -2092,6 +2349,11 @@
         enterPlanet(chip.id)
         return
       }
+      const moon = pickMoon(event.clientX, event.clientY)
+      if (moon) {
+        if (options.onPlayMoon) options.onPlayMoon(moon.playlistId, moon.trackId)
+        return
+      }
       const node = pickNode(event.clientX, event.clientY)
       if (!node) return
       const spot = pickSpot(event.clientX, event.clientY, node)
@@ -2106,13 +2368,15 @@
       if (pointer) return
       lastPointerPosition = null
       hoverSpot = null
+      hoverMoon = null
       spotlight.nodeId = null
       setHover(null)
       requestFrame()
     }
 
     function handleDoubleClick(event) {
-      if (!pickNode(event.clientX, event.clientY) && !pickChip(event.clientX, event.clientY)) fit({ resetOrientation: true })
+      if (pickNode(event.clientX, event.clientY) || pickChip(event.clientX, event.clientY) || pickMoon(event.clientX, event.clientY)) return
+      fit({ resetOrientation: true })
     }
 
     const handleContextMenu = (event) => event.preventDefault()
@@ -2143,6 +2407,7 @@
 
     return {
       setData,
+      setMoons,
       setHighlight,
       setPlayback,
       refreshTheme,
@@ -2185,6 +2450,19 @@
         const rect = overlay.getBoundingClientRect()
         return { x: rect.left + projected.x, y: rect.top + projected.y }
       },
+      getMoonScreenPoint(id, trackId) {
+        const found = findMoon(id, trackId)
+        if (!found) return null
+        const rect = overlay.getBoundingClientRect()
+        return {
+          x: rect.left + found.item.screen.x,
+          y: rect.top + found.item.screen.y,
+          radius: found.item.screen.radius,
+          hidden: isMoonHidden(found.item),
+        }
+      },
+      getMoonTrackIds: (id) => (nodes.get(id)?.moons?.items || []).map((item) => item.track.id),
+      isGuest: (id) => Boolean(nodes.get(id)?.guest),
       isAnimating: () => Boolean(moveAnimation || cameraAnimation || ship.flight),
       getShip: () => ({
         visible: ship.visible,

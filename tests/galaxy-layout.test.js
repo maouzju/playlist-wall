@@ -210,6 +210,53 @@ test('buildGalaxy 自己认不出风格的歌单跟最像的邻居走', () => {
   assert.equal(nodeOf(galaxy, 4).style.planet, '荒月')
 })
 
+test('buildGalaxy 把还没收藏的推荐歌单排到最像它的星球旁边，自己的星球一颗不挪', () => {
+  const library = makeLibrary()
+  const guests = [
+    makePlaylist(-101, 'late trumpet', ['Miles', 'Baker', 'Getz', 'Rollins']),
+    makePlaylist(-102, 'keys and fugues', ['Bach', 'Scarlatti', 'Rameau']),
+    makePlaylist(-103, 'strangers', ['Nobody A', 'Nobody B']),
+    makePlaylist(1, '已经收藏过的不算', ['Miles']),
+  ]
+  const plain = buildGalaxy(library)
+  const galaxy = buildGalaxy(library, { guests })
+
+  assert.equal(galaxy.nodes.length, 12)
+  for (const node of plain.nodes) {
+    assert.deepEqual(
+      [nodeOf(galaxy, node.id).x, nodeOf(galaxy, node.id).y, nodeOf(galaxy, node.id).z],
+      [node.x, node.y, node.z]
+    )
+    assert.ok(!nodeOf(galaxy, node.id).guest)
+    assert.ok(node.neighbors.every((neighbor) => neighbor.id > 0))
+  }
+  assert.deepEqual(galaxy.nodes.filter((node) => node.guest).map((node) => node.id), [-101, -102, -103])
+
+  // 爵士的落在爵士那一堆里，巴洛克的落在巴洛克那一堆里
+  assert.ok(distance(galaxy, -101, 1) < distance(galaxy, -101, 4))
+  assert.ok(distance(galaxy, -101, 1) < distance(galaxy, -101, 7))
+  assert.ok(distance(galaxy, -102, 4) < distance(galaxy, -102, 1))
+  assert.equal(nodeOf(galaxy, -101).neighbors[0].sharedArtists.includes('Miles'), true)
+  assert.equal(nodeOf(galaxy, -101).style.id, 'jazz')
+
+  // 跟谁都不像的排在星图外沿
+  const farthestOwn = Math.max(...plain.nodes.map((node) => Math.hypot(node.x, node.y, node.z)))
+  const stranger = nodeOf(galaxy, -103)
+  assert.deepEqual(stranger.neighbors, [])
+  assert.ok(Math.hypot(stranger.x, stranger.y, stranger.z) > farthestOwn * 0.6)
+
+  // 谁也不压着谁
+  for (let i = 0; i < galaxy.nodes.length; i += 1) {
+    for (let j = i + 1; j < galaxy.nodes.length; j += 1) {
+      const a = galaxy.nodes[i]
+      const b = galaxy.nodes[j]
+      assert.ok(between(a, b) > a.r + b.r, `${a.id} 和 ${b.id} 叠在一起了`)
+    }
+  }
+
+  assert.deepEqual(buildGalaxy(library, { guests }), galaxy)
+})
+
 test('buildSignature 只在歌单内容变了的时候变', () => {
   const library = makeLibrary()
   const signature = buildSignature(library)

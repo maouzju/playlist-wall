@@ -21,6 +21,11 @@ const SESSION_LAYOUT_STORAGE_KEY = 'playlist-wall-session-layout'
 const GALAXY_STORAGE_KEY = 'playlist-wall-galaxy-layout'
 const GALAXY_REFRESH_DELAY_MS = 400
 const GALAXY_ROUTE_STOPS = 6
+// 星图上最多放几颗未知星球（推荐来的、还没收藏的歌单）
+const GALAXY_GUEST_LIMIT = 12
+const GALAXY_GUEST_RETRY_MS = 60000
+// 卫星（相似推荐）一张一张慢慢要，不一口气把所有歌单都请求一遍
+const GALAXY_MOON_PUMP_MS = 1500
 const PATCH_COALESCE_MS = 300
 const PATCH_PLAYBACK_DEFER_MS = 1200
 const RECOMMENDATION_COUNT = 4
@@ -405,7 +410,7 @@ const state = {
   settings: loadStoredSettings(),
   uiSession: loadUiSessionState(),
   layout: { columns: 1 },
-  galaxy: { open: false },
+  galaxy: { open: false, guestPlaylists: [] },
   localPlayCounts: new Map(),
   cloudPlayCounts: new Map(),
   combinedPlayCounts: new Map(),
@@ -735,7 +740,7 @@ function createMockBridge() {
       buildMockPlaylist(203, '\u79c1\u5bc6\u6b4c\u5355', 18, 4, true, '\u8be5\u6b4c\u5355\u662f\u79c1\u5bc6\u7684\uff0c\u65e0\u6cd5\u5c55\u5f00\u3002'),
     ]
   seedMockLikedPlaylistOverlap(basePlaylists)
-  const defaultExplorePlaylists = buildMockExplorePlaylists()
+  const defaultExplorePlaylists = galaxyDemo ? buildGalaxyMockExplorePlaylists() : buildMockExplorePlaylists()
   const artistTrackStore = buildMockArtistSongStore(basePlaylists)
   const recommendationStore = new Map()
   let nextMockPlaylistId = Math.max(0, ...basePlaylists.map((playlist) => Number(playlist.id || 0))) + 1
@@ -2073,6 +2078,48 @@ function buildGalaxyMockPlaylists() {
   return playlists
 }
 
+// 星图演示用的推荐歌单：四张各贴一种风格，一张两种风格掺半，一张跟谁都不沾边
+function buildGalaxyMockExplorePlaylists() {
+  const groups = ['爵士', '古典', '后摇', '电子', '民谣', '动画']
+  const specs = [
+    { id: 951, name: '深夜小号', mix: [0], label: '根据你常听的爵士推荐' },
+    { id: 952, name: '羽管键琴与赋格', mix: [1], label: '每日推荐' },
+    { id: 953, name: '合成器公路', mix: [3], label: '每日推荐' },
+    { id: 954, name: '篝火边的吉他', mix: [4], label: '社区精选' },
+    { id: 955, name: '失真与弦乐', mix: [2, 1], label: '社区精选' },
+    { id: 956, name: '海风电台', mix: [], label: '社区精选' },
+  ]
+  return specs.map((spec, specIndex) => {
+    const trackCount = 14 + specIndex * 5
+    const tracks = Array.from({ length: trackCount }, (_, index) => {
+      const groupIndex = spec.mix.length ? spec.mix[index % spec.mix.length] : -1
+      // 每三首里有一首是星图里没出现过的新歌手
+      const stranger = groupIndex < 0 || index % 3 === 2
+      const artistSlot = (index * 5 + specIndex) % 8
+      const artistId = stranger ? 9000 + specIndex * 10 + (index % 6) : groupIndex * 100 + artistSlot + 1
+      const artistName = stranger ? `新面孔 ${specIndex + 1}-${(index % 6) + 1}` : `${groups[groupIndex]}乐手 ${artistSlot + 1}`
+      return {
+        id: spec.id * 1000 + index + 1,
+        position: index + 1,
+        name: `${spec.name} ${index + 1}`,
+        artists: [artistName],
+        artistEntries: [{ id: artistId, name: artistName }],
+        album: `${spec.name}专辑 ${(index % 3) + 1}`,
+        albumId: spec.id * 10 + (index % 3) + 1,
+        albumCoverUrl: buildMockCover(artistId),
+        durationMs: 175000 + ((index % 5) * 8000),
+      }
+    })
+    return buildMockPlaylist(spec.id, spec.name, trackCount, 5000 + specIndex, true, '', {
+      creatorName: '云音乐推荐',
+      exploreSourceLabel: spec.label,
+      isExplore: true,
+      playCount: 120000 + specIndex * 31000,
+      tracks,
+    })
+  })
+}
+
 function buildMockTrackFromSeed(id, name, options = {}) {
   const normalizedId = Number(id || 0)
   const artistId = Number(options.artistId || ((Math.abs(normalizedId) % 5) + 1))
@@ -2744,6 +2791,9 @@ function cacheRefs() {
   refs.galaxyPlanetMeta = document.getElementById('galaxy-planet-meta')
   refs.galaxyBackBtn = document.getElementById('galaxy-back-btn')
   refs.galaxyOpenWallBtn = document.getElementById('galaxy-open-wall-btn')
+  refs.galaxyMoonBar = document.getElementById('galaxy-moon-bar')
+  refs.galaxyMoonText = document.getElementById('galaxy-moon-text')
+  refs.galaxyMoonAddBtn = document.getElementById('galaxy-moon-add-btn')
   refs.settingsBtn = document.getElementById('settings-btn')
   refs.settingsPanel = document.getElementById('settings-panel')
   refs.settingsCloseBtn = document.getElementById('settings-close-btn')
@@ -5549,6 +5599,7 @@ function resetAppState() {
   state.playlists = []
   state.spotifyPlaylists = []
   state.explorePlaylists = []
+  state.galaxy.guestPlaylists = []
   state.artistPlaylists = []
   state.concertEvents = []
   state.concertPlaylists = []
@@ -5660,6 +5711,8 @@ function resetAppState() {
   refs.wallEmpty.classList.add('hidden')
   closeGalaxyView()
   galaxyRuntime.signature = ''
+  galaxyRuntime.guestsRequested = false
+  galaxyRuntime.guestRetryAt = 0
   refs.audio.pause()
   refs.audio.removeAttribute('src')
   refs.audio.load()
@@ -6281,6 +6334,8 @@ function normalizePlaylist(playlist) {
 
 function refreshPlaylistMap() {
   state.playlistMap = new Map([
+    // 星图上的未知星球：排在最前，同一张歌单在别处也有的话以别处的为准
+    ...state.galaxy.guestPlaylists.map((playlist) => [playlist.id, playlist]),
     ...state.playlists.map((playlist) => [playlist.id, playlist]),
     ...state.spotifyPlaylists.map((playlist) => [playlist.id, playlist]),
     ...state.explorePlaylists.map((playlist) => [playlist.id, playlist]),
@@ -9049,6 +9104,8 @@ function refreshRecommendationTracks(playlistId, recommendationState = ensureRec
   const playlist = getPlaylistById(playlistId)
   recommendationState.tracks = pickVisibleRecommendationTracks(playlist, recommendationState.poolTracks)
   syncRecommendationQueueWithVisibleTracks(playlistId, recommendationState.tracks)
+  // 星图上这张歌单的卫星跟着换
+  scheduleGalaxyRefresh()
 }
 
 function pickVisibleRecommendationTracks(playlist, poolTracks) {
@@ -16653,6 +16710,9 @@ function bindAiEvents() {
 // 歌单 = 星球（越像挨得越近，风格决定星球长什么样），歌 = 星球上的地点，飞船 = 现在播到哪了。
 // 相似度、排版、认风格在 galaxy-layout.js，星球的画法在 galaxy-shaders.js，3D 画面在 galaxy-view.js，这里只做接线。
 
+// 另外两样“还没收的”都画成虚线圈：
+// - 卫星 = 这张歌单的相似推荐里还没收进来的歌（跟歌单墙里“相似推荐”是同一份），点了试听；
+// - 未知星球 = 网易云推荐来、还没收藏的歌单，落在最像它的那几颗星球中间。
 const galaxyRuntime = {
   view: null,
   enginePromise: null,
@@ -16660,6 +16720,9 @@ const galaxyRuntime = {
   signature: '',
   playbackKey: '',
   refreshTimer: 0,
+  guestsRequested: false,
+  guestRetryAt: 0,
+  moonTimer: 0,
 }
 
 function getGalaxyPlaylists() {
@@ -16721,10 +16784,18 @@ function ensureGalaxyView() {
       canvas: refs.galaxyCanvas,
       overlay: refs.galaxyOverlay,
       tooltip: refs.galaxyTooltip,
-      renderTooltip: renderGalaxyTooltip,
+      renderTooltip: (node) => {
+        // 鼠标指到的星球先要卫星，不用等轮到它
+        requestGalaxyMoons(node.id)
+        return renderGalaxyTooltip(node)
+      },
       getTracks: getGalaxySurfaceTracks,
       onPlayTrack: (playlistId, trackId) => void playFromPlaylist(playlistId, trackId),
-      onEnterChange: renderGalaxyPlanetBar,
+      onPlayMoon: (playlistId, trackId) => void playRecommendedTrack(playlistId, trackId),
+      onEnterChange: (node) => {
+        if (node) requestGalaxyMoons(node.id)
+        renderGalaxyPlanetBar(node)
+      },
     })
   } catch (error) {
     // 显卡或驱动不支持 WebGL 时画不了 3D
@@ -16743,10 +16814,206 @@ function getGalaxySurfaceTracks(playlistId) {
   }))
 }
 
+// ---- 未知星球 ----
+
+function getGalaxyGuestPlaylists() {
+  return state.galaxy.guestPlaylists
+    .filter((playlist) => playlist.tracks.length && !isExplorePlaylistSubscribed(playlist))
+    .slice(0, GALAXY_GUEST_LIMIT)
+}
+
+// 要一次网易云的推荐歌单（每日推荐 + 社区精选）。探索页已经拿过默认推荐的话直接用它的
+async function loadGalaxyGuests() {
+  if (galaxyRuntime.guestsRequested || Date.now() < galaxyRuntime.guestRetryAt) {
+    return
+  }
+  galaxyRuntime.guestsRequested = true
+
+  let playlists = []
+  if (state.exploreLoaded && !state.exploreQuery && !state.exploreArtistSearchRef && state.explorePlaylists.length) {
+    playlists = state.explorePlaylists
+  } else {
+    let result = null
+    try {
+      result = await appBridge.getExplorePlaylists({})
+    } catch {}
+    if (!result?.ok) {
+      // 没登录或者网络不通：星图照常用，过一会儿再开星图时重试
+      galaxyRuntime.guestsRequested = false
+      galaxyRuntime.guestRetryAt = Date.now() + GALAXY_GUEST_RETRY_MS
+      return
+    }
+    playlists = (Array.isArray(result.playlists) ? result.playlists : []).map(normalizePlaylist)
+  }
+
+  state.galaxy.guestPlaylists = playlists.filter((playlist) => playlist.isExplore)
+  refreshPlaylistMap()
+}
+
+async function subscribeGalaxyGuest(playlistId) {
+  // 顶栏按钮先变成“正在收藏…”；收藏成了这颗星球会原地换成自己的星球，没成就把按钮恢复
+  const renderBar = () => {
+    if (galaxyRuntime.view?.getEnteredId() === playlistId && galaxyRuntime.view.isGuest(playlistId)) {
+      renderGalaxyPlanetBar({ ...getGalaxyNodeSummary(playlistId), id: playlistId, guest: true })
+    }
+  }
+  const watching = galaxyRuntime.view?.getEnteredId() === playlistId
+  const source = getPlaylistById(playlistId)
+  const pending = subscribeExplorePlaylistFromCard(playlistId)
+  renderBar()
+  await pending
+  const subscribed = getLibraryPlaylistBySourceId(source?.sourcePlaylistId || source?.id)
+  if (subscribed && watching && state.galaxy.open) {
+    // 新星球比未知星球大一圈，会被旁边的星球挤开一点：镜头跟过去
+    refreshGalaxyView()
+    galaxyRuntime.view?.enterPlanet(subscribed.id)
+    return
+  }
+  renderBar()
+}
+
+function getGalaxyNodeSummary(playlistId) {
+  const playlist = getPlaylistById(playlistId)
+  return {
+    name: playlist?.name || '',
+    trackCount: Math.max(Number(playlist?.trackCount || 0), playlist?.tracks?.length || 0),
+    style: galaxyRuntime.view?.getStyle(playlistId) || null,
+  }
+}
+
+// ---- 卫星 ----
+
+function canGalaxyPlaylistHaveMoons(playlist) {
+  return Boolean(
+    playlist
+    && !playlist.isExplore
+    && !playlist.isArtist
+    && !playlist.isConcert
+    && !isImportedReadOnlyPlaylist(playlist)
+    && playlist.hydrated
+    && !playlist.tracksError
+    && playlist.tracks.length
+  )
+}
+
+// 给一张歌单要相似推荐；走歌单墙“相似推荐”同一条队列，要过的不会再要
+function requestGalaxyMoons(playlistId) {
+  const playlist = getPlaylistById(playlistId)
+  if (!canGalaxyPlaylistHaveMoons(playlist) || renderRuntime.recommendationGlobalError) {
+    return false
+  }
+  const recommendationState = ensureRecommendationState(playlist.id)
+  if (recommendationState.status !== 'idle') {
+    return false
+  }
+  recommendationState.status = 'loading'
+  recommendationState.errorMessage = ''
+  updatePlaylistRecommendationNodes(playlist.id)
+  if (!renderRuntime.recommendationQueue.includes(playlist.id)) {
+    renderRuntime.recommendationQueue.push(playlist.id)
+  }
+  processRecommendationQueue()
+  return true
+}
+
+// 星图开着的时候一张一张把卫星要齐：正在播的那张先要，其余从大到小
+function pumpGalaxyMoons() {
+  galaxyRuntime.moonTimer = 0
+  if (!state.galaxy.open || renderRuntime.recommendationGlobalError) {
+    return
+  }
+  const pending = getGalaxyPlaylists().filter((playlist) =>
+    canGalaxyPlaylistHaveMoons(playlist)
+    && (state.recommendations.get(Number(playlist.id))?.status || 'idle') === 'idle'
+  )
+  if (!pending.length) {
+    return
+  }
+  if (renderRuntime.recommendationQueue.length < RECOMMENDATION_CONCURRENCY) {
+    const playingId = Number(state.queuePlaylistId || 0)
+    pending.sort((left, right) =>
+      Number(right.id === playingId) - Number(left.id === playingId)
+      || right.tracks.length - left.tracks.length
+    )
+    requestGalaxyMoons(pending[0].id)
+  }
+  galaxyRuntime.moonTimer = window.setTimeout(pumpGalaxyMoons, GALAXY_MOON_PUMP_MS)
+}
+
+function startGalaxyMoonPump() {
+  if (state.galaxy.open && !galaxyRuntime.moonTimer) {
+    galaxyRuntime.moonTimer = window.setTimeout(pumpGalaxyMoons, GALAXY_MOON_PUMP_MS)
+  }
+}
+
+function syncGalaxyMoons() {
+  const view = galaxyRuntime.view
+  if (!state.galaxy.open || !view) {
+    return
+  }
+  const moons = new Map()
+  for (const playlist of getGalaxyPlaylists()) {
+    const recommendationState = state.recommendations.get(Number(playlist.id))
+    if (recommendationState?.status !== 'ready' || !recommendationState.tracks.length) {
+      continue
+    }
+    moons.set(playlist.id, recommendationState.tracks.map((track) => ({
+      id: track.id,
+      name: track.name,
+      artist: (track.artists || []).join(' / '),
+    })))
+  }
+  view.setMoons(moons)
+}
+
+// 正在试听的那颗卫星：哪张歌单的、哪首歌
+function getGalaxyAuditionMoon() {
+  if (state.queueMode !== 'recommendation') {
+    return null
+  }
+  const playlist = getPlaylistById(state.queuePlaylistId)
+  const track = getCurrentTrack()
+  const recommendationState = playlist ? state.recommendations.get(Number(playlist.id)) : null
+  if (!track || !recommendationState?.tracks.some((item) => item.id === track.id)) {
+    return null
+  }
+  return { playlist, track, adding: recommendationState.addingTrackIds.has(track.id) }
+}
+
+function renderGalaxyMoonBar() {
+  const moon = state.galaxy.open ? getGalaxyAuditionMoon() : null
+  refs.galaxyMoonBar.classList.toggle('hidden', !moon)
+  if (!moon) {
+    return
+  }
+  const artists = (moon.track.artists || []).join(' / ')
+  const canAdd = isOwnedPlaylist(moon.playlist)
+  refs.galaxyMoonText.textContent = `正在试听卫星：${moon.track.name}${artists ? ` · ${artists}` : ''}`
+  refs.galaxyMoonAddBtn.classList.toggle('hidden', !canAdd)
+  refs.galaxyMoonAddBtn.disabled = moon.adding
+  refs.galaxyMoonAddBtn.textContent = moon.adding ? '正在收进去…' : `收进「${moon.playlist.name}」`
+  refs.galaxyMoonAddBtn.title = `把这首歌加进「${moon.playlist.name}」`
+}
+
+async function addGalaxyAuditionMoon() {
+  const moon = getGalaxyAuditionMoon()
+  if (!moon || moon.adding) {
+    return
+  }
+  const pending = addRecommendedTrackToPlaylist(moon.playlist.id, moon.track.id)
+  renderGalaxyMoonBar()
+  await pending
+  renderGalaxyMoonBar()
+}
+
 function renderGalaxyStyleLabel(style) {
   const color = window.GalaxyShaders.STYLE_COLORS[style?.id] || window.GalaxyShaders.STYLE_COLORS.unknown
   const text = style?.label ? `${style.label} · ${style.planet}` : '认不出风格 · 荒月'
   return `<span class="galaxy-style-dot" style="background:${color}"></span>${escapeHtml(text)}`
+}
+
+function renderGalaxyGuestLabel(node) {
+  return escapeHtml(node.style?.label ? `未知星球，还没收藏 · 像${node.style.label}` : '未知星球，还没收藏')
 }
 
 function renderGalaxyTooltip(node) {
@@ -16771,23 +17038,38 @@ function renderGalaxyTooltip(node) {
   return [
     `<div class="galaxy-tip__head">${cover}<div>`,
     `<div class="galaxy-tip__name">${escapeHtml(node.name)}</div>`,
-    `<div class="galaxy-tip__meta">${formatNumber(node.trackCount)} 首 · ${renderGalaxyStyleLabel(node.style)}</div>`,
+    `<div class="galaxy-tip__meta">${formatNumber(node.trackCount)} 首 · ${
+      node.guest ? renderGalaxyGuestLabel(node) : renderGalaxyStyleLabel(node.style)
+    }</div>`,
     '</div></div>',
-    `<div class="galaxy-tip__kicker">${rows.length ? '最像' : '附近没有相像的歌单'}</div>`,
+    node.guest && node.guestSource ? `<div class="galaxy-tip__kicker">${escapeHtml(node.guestSource)}</div>` : '',
+    `<div class="galaxy-tip__kicker">${node.guest
+      ? (rows.length ? '最像你的' : '跟你的歌单都不太像，排在星图边上')
+      : (rows.length ? '最像' : '附近没有相像的歌单')}</div>`,
     ...rows,
   ].join('')
 }
 
 function renderGalaxyPlanetBar(node) {
   refs.galaxyPlanetBar.classList.toggle('hidden', !node)
-  refs.galaxyHint.textContent = node
-    ? '点一个地点，从那首歌开始播 · 拖动转动星球 · Esc 回星图'
-    : '点星球飞过去 · 拖动旋转 · 滚轮缩放 · 右键拖动平移'
   if (!node) {
+    refs.galaxyHint.textContent = '点星球飞过去 · 拖动旋转 · 滚轮缩放 · 右键拖动平移 · 虚线圈着的是还没收的'
     return
   }
   refs.galaxyPlanetName.textContent = node.name
+  if (node.guest) {
+    const playlist = getPlaylistById(node.id)
+    const subscribing = isExplorePlaylistSubscribing(playlist)
+    refs.galaxyHint.textContent = '点一个地点试听 · 喜欢就点上面的「收藏这张歌单」 · Esc 回星图'
+    refs.galaxyPlanetMeta.innerHTML = `${formatNumber(node.trackCount)} 首 · ${renderGalaxyGuestLabel(node)}`
+    refs.galaxyOpenWallBtn.textContent = subscribing ? '正在收藏…' : '收藏这张歌单'
+    refs.galaxyOpenWallBtn.disabled = subscribing
+    return
+  }
+  refs.galaxyHint.textContent = '点一个地点，从那首歌开始播 · 点旁边的卫星，试听还没收进来的相似歌曲 · Esc 回星图'
   refs.galaxyPlanetMeta.innerHTML = `${formatNumber(node.trackCount)} 首 · ${renderGalaxyStyleLabel(node.style)}`
+  refs.galaxyOpenWallBtn.textContent = '在歌单墙里看'
+  refs.galaxyOpenWallBtn.disabled = false
 }
 
 function refreshGalaxyView({ animate = true } = {}) {
@@ -16810,29 +17092,48 @@ function refreshGalaxyView({ animate = true } = {}) {
     return
   }
 
-  const signature = window.GalaxyLayout.buildSignature(playlists)
+  // 未知星球每天都在换，不算进“歌单变没变”：存下来的排版只认自己的歌单
+  const guests = hasGalaxy ? getGalaxyGuestPlaylists() : []
+  const ownSignature = window.GalaxyLayout.buildSignature(playlists)
+  const signature = guests.length ? `${ownSignature}|${window.GalaxyLayout.buildSignature(guests)}` : ownSignature
   if (signature !== galaxyRuntime.signature) {
     // 画面上已经有星球就接着它们的位置排；刚打开应用则用上次存下来的
     const shownPositions = view.getPositions()
     const stored = shownPositions.size ? null : loadGalaxyLayout()
+    const previousPositions = stored ? stored.positions : shownPositions
+    // 刚收藏的未知星球：在原地变成自己的星球，不挪窝
+    for (const playlist of playlists) {
+      const guestId = -Math.abs(Number(playlist.sourcePlaylistId || playlist.id || 0))
+      if (guestId && !previousPositions.has(playlist.id) && previousPositions.has(guestId)) {
+        previousPositions.set(playlist.id, previousPositions.get(guestId))
+      }
+    }
     const galaxy = window.GalaxyLayout.buildGalaxy(hasGalaxy ? playlists : [], {
-      previousPositions: stored ? stored.positions : shownPositions,
-      settled: Boolean(stored && stored.signature === signature),
+      previousPositions,
+      settled: Boolean(stored && stored.signature === ownSignature),
+      guests,
     })
     for (const node of galaxy.nodes) {
       const playlist = getPlaylistById(node.id)
       node.coverUrl = optimizeCoverUrl(playlist?.coverUrl || playlist?.dominantAlbumCoverUrl || '', 160)
+      if (node.guest) {
+        node.guestSource = playlist?.exploreSourceLabel || ''
+      }
     }
     view.setData(galaxy, { animate })
     galaxyRuntime.signature = signature
     galaxyRuntime.playbackKey = ''
     if (hasGalaxy) {
-      saveGalaxyLayout(signature, view.getPositions())
+      const guestIds = new Set(guests.map((playlist) => playlist.id))
+      saveGalaxyLayout(ownSignature, new Map([...view.getPositions()].filter(([id]) => !guestIds.has(id))))
     }
+    startGalaxyMoonPump()
   }
 
+  syncGalaxyMoons()
   syncGalaxyHighlight()
   syncGalaxyPlayback()
+  renderGalaxyMoonBar()
 }
 
 function scheduleGalaxyRefresh() {
@@ -16912,6 +17213,7 @@ function syncGalaxyPlayback() {
   }
   galaxyRuntime.playbackKey = playbackKey
   view.setPlayback({ playlistId, trackId: track ? track.id : null, upcoming, playing })
+  renderGalaxyMoonBar()
 }
 
 function openGalaxyView() {
@@ -16926,6 +17228,8 @@ function openGalaxyView() {
   refs.galaxyBtn.classList.add('is-active')
   refs.galaxyBtn.setAttribute('aria-pressed', 'true')
   renderGalaxyPlanetBar(null)
+  void loadGalaxyGuests()
+  startGalaxyMoonPump()
   void loadGalaxyEngine().then((loaded) => {
     if (!loaded) {
       galaxyRuntime.unsupported = true
@@ -16951,6 +17255,11 @@ function closeGalaxyView() {
     window.clearTimeout(galaxyRuntime.refreshTimer)
     galaxyRuntime.refreshTimer = 0
   }
+  if (galaxyRuntime.moonTimer) {
+    window.clearTimeout(galaxyRuntime.moonTimer)
+    galaxyRuntime.moonTimer = 0
+  }
+  refs.galaxyMoonBar.classList.add('hidden')
   refs.galaxyView.classList.remove('is-open')
   refs.galaxyView.setAttribute('aria-hidden', 'true')
   refs.galaxyBtn.classList.remove('is-active')
@@ -16984,6 +17293,10 @@ async function openGalaxyPlanetInWall() {
   if (!playlist) {
     return
   }
+  if (galaxyRuntime.view.isGuest(playlistId)) {
+    await subscribeGalaxyGuest(playlistId)
+    return
+  }
   closeGalaxyView()
   await focusAndFlashPlaylist(getPlaylistTab(playlist), playlist.id)
 }
@@ -16992,4 +17305,5 @@ function bindGalaxyEvents() {
   refs.galaxyBtn.addEventListener('click', toggleGalaxyView)
   refs.galaxyBackBtn.addEventListener('click', () => galaxyRuntime.view?.fit())
   refs.galaxyOpenWallBtn.addEventListener('click', () => void openGalaxyPlanetInWall())
+  refs.galaxyMoonAddBtn.addEventListener('click', () => void addGalaxyAuditionMoon())
 }

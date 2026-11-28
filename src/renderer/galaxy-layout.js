@@ -759,7 +759,166 @@
       }
     })
 
-    return { nodes, links }
+    const guestNodes = Array.isArray(options.guests) && options.guests.length
+      ? placeGuests(source, nodes, options.guests)
+      : []
+    return { nodes: guestNodes.length ? [...nodes, ...guestNodes] : nodes, links }
+  }
+
+  // 未知星球：网易云推荐过来、用户还没收藏的歌单。
+  // 自己的星球一颗都不挪；每颗未知星球落在最像它的那几颗自己的星球中间，
+  // 跟谁都不像的排到星图外沿去。
+  const GUEST_MIN_SCORE = 0.06
+  const GUEST_RADIUS_SCALE = 0.85
+  function placeGuests(corePlaylists, coreNodes, guestPlaylists) {
+    const coreIds = new Set(corePlaylists.map((playlist) => playlist.id))
+    const seenGuestIds = new Set()
+    const guests = guestPlaylists.filter((playlist) => {
+      if (!playlist || playlist.id === undefined || coreIds.has(playlist.id) || seenGuestIds.has(playlist.id)) return false
+      seenGuestIds.add(playlist.id)
+      return true
+    })
+    const coreCount = corePlaylists.length
+    if (!guests.length || !coreCount) return []
+
+    const all = [...corePlaylists, ...guests]
+    const count = all.length
+    const { stats, artistDisplayNames } = collectPlaylistStats(all)
+    const { similarity, artistIdf } = buildSimilarity(stats)
+    const rankedNeighbors = stats.map((_, index) => rankNeighbors(similarity, count, index))
+    const styles = detectStyles(stats, rankedNeighbors)
+
+    let rim = 0
+    for (const node of coreNodes) {
+      rim = Math.max(rim, Math.hypot(node.x / AXIS_SPREAD[0], node.y / AXIS_SPREAD[1], node.z / AXIS_SPREAD[2]) + node.r)
+    }
+
+    const bodies = coreNodes.map((node) => ({ x: node.x, y: node.y, z: node.z, room: node.r * ORBIT_ROOM }))
+    const placed = guests.map((playlist, guestIndex) => {
+      const index = coreCount + guestIndex
+      const radius = radiusForTrackCount(stats[index].trackCount) * GUEST_RADIUS_SCALE
+      const room = radius * ORBIT_ROOM
+      // 真的像：有共同的歌手或者同一首歌。只是语种、歌单名沾边的不算，不然中文推荐歌单会全挤到同一个角落
+      const likeNeighbors = rankedNeighbors[index]
+        .filter((neighbor) => neighbor.index < coreCount && neighbor.score >= GUEST_MIN_SCORE)
+        .slice(0, 8)
+      const coreNeighbors = likeNeighbors.filter((neighbor) => (
+        describeSharedArtists(stats[index], stats[neighbor.index], artistIdf, artistDisplayNames, 1).total > 0
+        || countSharedTracks(stats[index], stats[neighbor.index]) > 0
+      ))
+      const anchors = coreNeighbors.slice(0, 3)
+
+      let hash = 2166136261
+      for (const char of String(playlist.id)) {
+        hash ^= char.charCodeAt(0)
+        hash = Math.imul(hash, 16777619)
+      }
+      const random = createSeededRandom(hash)
+      const up = random() * 2 - 1
+      const angle = random() * Math.PI * 2
+      const ring = Math.sqrt(1 - up * up)
+      const direction = [Math.cos(angle) * ring, up, Math.sin(angle) * ring]
+
+      const home = [0, 0, 0]
+      let start
+      if (anchors.length) {
+        let total = 0
+        for (const anchor of anchors) {
+          const node = coreNodes[anchor.index]
+          home[0] += node.x * anchor.score
+          home[1] += node.y * anchor.score
+          home[2] += node.z * anchor.score
+          total += anchor.score
+        }
+        for (let axis = 0; axis < 3; axis += 1) home[axis] /= total
+        // 从最像的那颗旁边出发，再被拉向几颗相像的星球中间
+        const nearest = coreNodes[anchors[0].index]
+        const offset = nearest.r * ORBIT_ROOM + room + 12
+        start = [nearest.x + direction[0] * offset, nearest.y + direction[1] * offset, nearest.z + direction[2] * offset]
+      } else {
+        // 不像任何一颗：排到外沿。语种之类沾点边的话，排在沾边的那一侧
+        const lean = [0, 0, 0]
+        for (const neighbor of likeNeighbors.slice(0, 3)) {
+          const node = coreNodes[neighbor.index]
+          lean[0] += node.x / AXIS_SPREAD[0]
+          lean[1] += node.y / AXIS_SPREAD[1]
+          lean[2] += node.z / AXIS_SPREAD[2]
+        }
+        const leanLength = Math.hypot(lean[0], lean[1], lean[2])
+        if (leanLength > 1) {
+          for (let axis = 0; axis < 3; axis += 1) direction[axis] = direction[axis] * 0.45 + lean[axis] / leanLength
+          const length = Math.hypot(direction[0], direction[1], direction[2]) || 1
+          for (let axis = 0; axis < 3; axis += 1) direction[axis] /= length
+        }
+        const distance = rim + room + 30
+        for (let axis = 0; axis < 3; axis += 1) home[axis] = direction[axis] * distance * AXIS_SPREAD[axis]
+        start = home.slice()
+      }
+      return { x: start[0], y: start[1], z: start[2], room, radius, home, index, coreNeighbors }
+    })
+
+    // 松弛：被“家”拉着，同时不许挤进任何星球的地盘。最后一段只管推开，保证不重叠
+    const ROUNDS = 220
+    for (let round = 0; round < ROUNDS; round += 1) {
+      const pull = round < ROUNDS - 50 ? 0.08 : 0
+      placed.forEach((guest, guestIndex) => {
+        guest.x += (guest.home[0] - guest.x) * pull
+        guest.y += (guest.home[1] - guest.y) * pull
+        guest.z += (guest.home[2] - guest.z) * pull
+        const pushAway = (other, share) => {
+          let vx = guest.x - other.x
+          let vy = guest.y - other.y
+          let vz = guest.z - other.z
+          let distance = Math.sqrt(vx * vx + vy * vy + vz * vz)
+          const minDistance = guest.room + other.room + 22
+          if (distance >= minDistance) return
+          if (distance < 0.01) {
+            const angle = (guestIndex * 137.5 * Math.PI) / 180
+            vx = Math.cos(angle)
+            vy = Math.sin(angle)
+            vz = 0.3
+            distance = Math.sqrt(vx * vx + vy * vy + vz * vz)
+          }
+          const step = ((minDistance - distance) / distance) * share
+          guest.x += vx * step
+          guest.y += vy * step
+          guest.z += vz * step
+        }
+        for (const body of bodies) pushAway(body, 1)
+        placed.forEach((other, otherIndex) => {
+          if (otherIndex !== guestIndex) pushAway(other, 0.5)
+        })
+      })
+    }
+
+    return placed.map((guest) => {
+      const stat = stats[guest.index]
+      return {
+        id: stat.id,
+        name: stat.name,
+        trackCount: stat.trackCount,
+        x: guest.x,
+        y: guest.y,
+        z: guest.z,
+        r: guest.radius,
+        style: styles[guest.index],
+        guest: true,
+        neighbors: guest.coreNeighbors
+          .slice(0, TOOLTIP_NEIGHBOR_COUNT)
+          .filter((neighbor) => neighbor.score >= TOOLTIP_MIN_SCORE)
+          .map((neighbor) => {
+            const shared = describeSharedArtists(stat, stats[neighbor.index], artistIdf, artistDisplayNames)
+            return {
+              id: stats[neighbor.index].id,
+              name: stats[neighbor.index].name,
+              score: neighbor.score,
+              sharedArtists: shared.names,
+              sharedArtistCount: shared.total,
+              sharedTrackCount: countSharedTracks(stat, stats[neighbor.index]),
+            }
+          }),
+      }
+    })
   }
 
   // 星球表面的“地点”：歌单里第 index 首歌在单位球面上的位置。

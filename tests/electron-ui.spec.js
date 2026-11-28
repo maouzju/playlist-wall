@@ -3364,7 +3364,8 @@ test.describe('playlist galaxy', () => {
       }
       const depths = [...positions.values()].map((point) => point.z)
       return {
-        count: positions.size,
+        // 推荐来的未知星球（id 是负的）另算
+        count: [...positions.keys()].filter((id) => id > 0).length,
         sameGroup: between(300, 301),
         otherGroup: between(300, 331),
         depth: Math.max(...depths) - Math.min(...depths),
@@ -3453,6 +3454,97 @@ test.describe('playlist galaxy', () => {
     await page.click('#tab-subscribed')
     await expect(page.locator('#galaxy-view')).not.toHaveClass(/is-open/)
     await expect(page.locator('#galaxy-btn')).toHaveAttribute('aria-pressed', 'false')
+  })
+
+  test('shows unsaved similar songs as moons and recommended playlists as unknown planets', async ({ page }) => {
+    await waitForWall(page, GALAXY_PAGE_URL)
+    await page.click('#galaxy-btn')
+    await settleGalaxy(page)
+
+    // 推荐歌单变成未知星球：贴着爵士的落在爵士那一堆，自己的星球数量不变
+    await page.waitForFunction(() => galaxyRuntime.view.isGuest(-951) && !galaxyRuntime.view.isAnimating(), null, { timeout: 30000 })
+    const guests = await page.evaluate(() => {
+      const positions = galaxyRuntime.view.getPositions()
+      const between = (left, right) => {
+        const a = positions.get(left)
+        const b = positions.get(right)
+        return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z)
+      }
+      const nearest = (id, group) => Math.min(...[0, 1, 2, 3, 4].map((slot) => between(id, group + slot)))
+      return {
+        own: [...positions.keys()].filter((id) => id > 0).length,
+        unknown: [...positions.keys()].filter((id) => id < 0).length,
+        jazzToJazz: nearest(-951, 300),
+        jazzToElectronic: nearest(-951, 330),
+        own300IsGuest: galaxyRuntime.view.isGuest(300),
+      }
+    })
+    expect(guests).toMatchObject({ own: 30, unknown: 6, own300IsGuest: false })
+    expect(guests.jazzToJazz).toBeLessThan(guests.jazzToElectronic)
+    await expect(page.locator('#galaxy-hint')).toContainText('虚线圈着的是还没收的')
+
+    // 飞到一颗自己的星球：它的相似推荐变成卫星
+    await page.evaluate(() => galaxyRuntime.view.enterPlanet(300))
+    await settleGalaxy(page)
+    await page.waitForFunction(() => galaxyRuntime.view.getMoonTrackIds(300).length === 4, null, { timeout: 30000 })
+    await expect(page.locator('#galaxy-hint')).toContainText('点旁边的卫星')
+    const moonIds = await page.evaluate(() => galaxyRuntime.view.getMoonTrackIds(300))
+    expect(await page.evaluate(() => state.recommendations.get(300).tracks.map((track) => track.id))).toEqual(moonIds)
+
+    // 点一颗没被挡住的卫星：试听，飞船跟过去
+    const findMoon = () => page.evaluate((ids) => {
+      const rect = document.querySelector('#galaxy-overlay').getBoundingClientRect()
+      for (const trackId of ids) {
+        const point = galaxyRuntime.view.getMoonScreenPoint(300, trackId)
+        if (point && !point.hidden && point.x > rect.left + 40 && point.x < rect.right - 40 && point.y > rect.top + 80 && point.y < rect.bottom - 90) {
+          return { trackId, x: point.x, y: point.y }
+        }
+      }
+      return null
+    }, moonIds)
+    await expect.poll(async () => Boolean(await findMoon()), { timeout: 60000 }).toBe(true)
+    let moon = await findMoon()
+    // 鼠标一指上去卫星就停住，再量一次位置才点得准
+    await page.mouse.move(moon.x, moon.y)
+    await page.waitForTimeout(1500)
+    moon = await page.evaluate(({ trackId }) => ({ trackId, ...galaxyRuntime.view.getMoonScreenPoint(300, trackId) }), moon)
+    await page.mouse.move(moon.x, moon.y)
+    await page.waitForTimeout(800)
+    moon = await page.evaluate(({ trackId }) => ({ trackId, ...galaxyRuntime.view.getMoonScreenPoint(300, trackId) }), moon)
+    await page.mouse.click(moon.x, moon.y)
+    await page.waitForFunction((trackId) => state.queueMode === 'recommendation' && state.currentTrackId === trackId, moon.trackId)
+    expect(await page.evaluate(() => state.queuePlaylistId)).toBe(300)
+    await expect(page.locator('#galaxy-moon-bar')).toBeVisible()
+    await expect(page.locator('#galaxy-moon-text')).toContainText('正在试听卫星')
+    await expect(page.locator('#galaxy-moon-add-btn')).toContainText('收进「爵士 1」')
+    await page.waitForFunction((trackId) => galaxyRuntime.view.getShip().trackId === trackId, moon.trackId)
+
+    // 收进歌单：卫星变成星球上的一个地点
+    await page.click('#galaxy-moon-add-btn')
+    await page.waitForFunction((trackId) => getPlaylistById(300).tracks.some((track) => track.id === trackId), moon.trackId)
+    await page.waitForFunction((trackId) => !galaxyRuntime.view.getMoonTrackIds(300).includes(trackId), moon.trackId)
+    await expect(page.locator('#galaxy-moon-bar')).toBeHidden()
+    await settleGalaxy(page)
+    expect(await page.evaluate((trackId) => Boolean(galaxyRuntime.view.getSpotScreenPoint(300, trackId) || getGalaxySurfaceTracks(300).some((track) => track.id === trackId)), moon.trackId)).toBe(true)
+
+    // 飞到未知星球：没有卫星，顶上的按钮是收藏
+    await page.evaluate(() => galaxyRuntime.view.enterPlanet(-951))
+    await page.waitForFunction(() => galaxyRuntime.view.getEnteredId() === -951 && !galaxyRuntime.view.isAnimating(), null, { timeout: 30000 })
+    await expect(page.locator('#galaxy-planet-name')).toHaveText('深夜小号')
+    await expect(page.locator('#galaxy-planet-meta')).toContainText('未知星球，还没收藏')
+    await expect(page.locator('#galaxy-open-wall-btn')).toHaveText('收藏这张歌单')
+    expect(await page.evaluate(() => galaxyRuntime.view.getMoonTrackIds(-951))).toEqual([])
+
+    // 收藏：变成自己的星球，镜头留在它身上
+    await page.click('#galaxy-open-wall-btn')
+    await page.waitForFunction(() => galaxyRuntime.view.getEnteredId() === 951 && !galaxyRuntime.view.isAnimating(), null, { timeout: 30000 })
+    expect(await page.evaluate(() => ({
+      stillUnknown: galaxyRuntime.view.getPositions().has(-951),
+      guest: galaxyRuntime.view.isGuest(951),
+      inLibrary: state.playlists.some((playlist) => playlist.id === 951),
+    }))).toEqual({ stillUnknown: false, guest: false, inLibrary: true })
+    await expect(page.locator('#galaxy-open-wall-btn')).toHaveText('在歌单墙里看')
+    await expect(page.locator('#galaxy-view')).toHaveClass(/is-open/)
   })
 
   test('can be rotated by dragging and dims planets that do not match the search', async ({ page }) => {

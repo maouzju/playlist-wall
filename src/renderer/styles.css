@@ -3543,6 +3543,41 @@ body[data-theme="dark"] .comment-reply-author {
   transform: translateX(-50%);
 }
 
+.galaxy-moon-bar {
+  position: absolute;
+  left: 50%;
+  bottom: calc(40px * var(--ui-scale));
+  display: flex;
+  align-items: center;
+  gap: calc(10px * var(--ui-scale));
+  max-width: calc(100% - (24px * var(--ui-scale)));
+  padding: calc(5px * var(--ui-scale)) calc(5px * var(--ui-scale)) calc(5px * var(--ui-scale)) calc(14px * var(--ui-scale));
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  transform: translateX(-50%);
+}
+
+.galaxy-moon-text {
+  min-width: 0;
+  overflow: hidden;
+  font-size: calc(12px * var(--ui-scale));
+  font-weight: 700;
+  line-height: 1.6;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.galaxy-moon-bar .galaxy-bar-btn {
+  max-width: 40vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.galaxy-bar-btn:disabled {
+  opacity: 0.55;
+}
+
 .galaxy-bar-btn {
   flex: none;
   border: 1px solid var(--line);
