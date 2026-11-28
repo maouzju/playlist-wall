@@ -1091,6 +1091,7 @@ button:focus-visible,
 }
 
 #content {
+  position: relative;
   min-height: 0;
   min-width: 0;
 }
@@ -3462,4 +3463,156 @@ body[data-theme="dark"] .comment-reply-author {
     width: 100vw;
     border-left: none;
   }
+}
+
+/* ---------- 歌单星图 ---------- */
+
+.top-action-btn.is-active {
+  background: var(--inverse-surface);
+  color: var(--inverse-text);
+}
+
+#galaxy-view {
+  position: absolute;
+  inset: 0;
+  z-index: 12;
+  overflow: hidden;
+  background: var(--bg);
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 160ms ease, visibility 0s linear 160ms;
+}
+
+#galaxy-view.is-open {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 160ms ease;
+}
+
+#galaxy-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  user-select: none;
+}
+
+.galaxy-hint {
+  position: absolute;
+  left: 50%;
+  bottom: calc(10px * var(--ui-scale));
+  padding: calc(4px * var(--ui-scale)) calc(10px * var(--ui-scale));
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--muted);
+  font-size: calc(12px * var(--ui-scale));
+  line-height: 1.2;
+  white-space: nowrap;
+  pointer-events: none;
+  transform: translateX(-50%);
+}
+
+.galaxy-planet-bar {
+  position: absolute;
+  top: calc(10px * var(--ui-scale));
+  left: 50%;
+  display: flex;
+  align-items: center;
+  gap: calc(10px * var(--ui-scale));
+  max-width: calc(100% - (24px * var(--ui-scale)));
+  padding: calc(5px * var(--ui-scale));
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  transform: translateX(-50%);
+}
+
+.galaxy-bar-btn {
+  flex: none;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: calc(5px * var(--ui-scale)) calc(12px * var(--ui-scale));
+  background: var(--surface);
+  color: var(--text);
+  font-size: calc(12px * var(--ui-scale));
+  font-weight: 700;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.galaxy-planet-title {
+  display: flex;
+  align-items: baseline;
+  gap: calc(8px * var(--ui-scale));
+  min-width: 0;
+  padding: 0 calc(4px * var(--ui-scale));
+}
+
+.galaxy-planet-name {
+  max-width: 36vw;
+  overflow: hidden;
+  font-size: calc(14px * var(--ui-scale));
+  font-weight: 800;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.galaxy-planet-meta {
+  flex: none;
+  color: var(--muted);
+  font-size: calc(12px * var(--ui-scale));
+  white-space: nowrap;
+}
+
+.galaxy-tooltip {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 2;
+  width: max-content;
+  max-width: calc(300px * var(--ui-scale));
+  padding: calc(10px * var(--ui-scale)) calc(12px * var(--ui-scale));
+  border: 1px solid var(--line);
+  border-radius: calc(12px * var(--ui-scale));
+  background: var(--surface);
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.1);
+  pointer-events: none;
+}
+
+.galaxy-tip__name {
+  font-size: calc(14px * var(--ui-scale));
+  font-weight: 800;
+  line-height: 1.3;
+}
+
+.galaxy-tip__meta,
+.galaxy-tip__kicker,
+.galaxy-tip__why {
+  color: var(--muted);
+  font-size: calc(12px * var(--ui-scale));
+  line-height: 1.35;
+}
+
+.galaxy-tip__kicker {
+  margin-top: calc(8px * var(--ui-scale));
+}
+
+.galaxy-tip__row {
+  margin-top: calc(5px * var(--ui-scale));
+}
+
+.galaxy-tip__peer {
+  font-size: calc(12px * var(--ui-scale));
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.galaxy-empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 6px;
+  text-align: center;
 }
