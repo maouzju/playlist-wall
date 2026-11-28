@@ -95,10 +95,33 @@
     uniform float uDim;
     uniform vec3 uLightDir;
     uniform vec3 uAtmo;
+    uniform vec4 uStorms[5];
     varying vec3 vObj;
     varying vec3 vNormalW;
     varying vec3 vPosW;
     ${NOISE}
+
+    // 气态星球上没有山：最常听的几首歌各是一个风暴眼（xyz 是位置，w 是大小，0 表示没有），听得越多越大。
+    // 椭圆顺着云带的方向拉长，里面的云绕着中心拧，外面有一圈暗边。
+    void storms(in vec3 p, in vec3 dark, in vec3 light, inout vec3 col) {
+      for (int i = 0; i < 5; i++) {
+        vec4 storm = uStorms[i];
+        if (storm.w <= 0.0 || dot(p, storm.xyz) < 0.5) continue;
+        vec3 east = cross(vec3(0.0, 1.0, 0.0), storm.xyz);
+        east = dot(east, east) < 0.0004 ? vec3(1.0, 0.0, 0.0) : normalize(east);
+        vec3 north = cross(storm.xyz, east);
+        vec3 offset = p - storm.xyz;
+        vec2 uv = vec2(dot(offset, east) / (storm.w * 1.7), dot(offset, north) / storm.w);
+        float r = length(uv);
+        if (r > 1.5) continue;
+        float angle = atan(uv.y, uv.x) + (1.0 - r) * 3.2 - uTime * 0.04;
+        float swirl = fbm(vec3(cos(angle) * 1.4, sin(angle) * 1.4, r * 5.0 + uSeed + float(i) * 7.0));
+        vec3 eye = mix(dark, light, smoothstep(0.3, 0.7, swirl) * (0.35 + 0.65 * r));
+        float edge = fwidth(r) + 0.02;
+        col = mix(col, eye, 1.0 - smoothstep(1.0 - edge * 2.0, 1.0, r));
+        col *= 1.0 - 0.3 * smoothstep(0.85, 1.0, r) * (1.0 - smoothstep(1.0, 1.35, r));
+      }
+    }
 
     vec3 hueShift(vec3 color, float angle) {
       vec3 k = vec3(0.57735);
@@ -142,6 +165,7 @@
         col = mix(vec3(0.45, 0.22, 0.14), vec3(0.76, 0.50, 0.28), smoothstep(0.30, 0.50, b));
         col = mix(col, vec3(0.90, 0.78, 0.58), smoothstep(0.50, 0.70, b));
         col *= 0.9 + 0.3 * (fine - 0.5);
+        storms(p, vec3(0.42, 0.13, 0.08), vec3(0.84, 0.44, 0.26), col);
         spec = 0.06;
       } else if (uType == 3) {
         // 摇滚 · 碎裂星球：黑色玄武岩，几片地方裂开、露出发红的岩浆
@@ -184,6 +208,7 @@
         col = mix(vec3(0.16, 0.21, 0.36), vec3(0.42, 0.49, 0.66), smoothstep(0.3, 0.7, w));
         col = mix(col, vec3(0.70, 0.74, 0.82), smoothstep(0.62, 0.85, w) * 0.5);
         col = mix(col, vec3(0.26, 0.46, 0.50), smoothstep(0.5, 0.75, b) * 0.35);
+        storms(p, vec3(0.09, 0.12, 0.26), vec3(0.80, 0.86, 0.94), col);
         spec = 0.08;
       } else if (uType == 7) {
         // 日系 · 樱花星球：粉色和奶白色的云带，外面飘着一圈花瓣
@@ -192,6 +217,7 @@
         col = mix(vec3(0.66, 0.38, 0.50), vec3(0.90, 0.62, 0.69), smoothstep(0.30, 0.48, b));
         col = mix(col, vec3(0.96, 0.88, 0.85), smoothstep(0.50, 0.66, b));
         col *= 0.92 + 0.24 * (fine - 0.5);
+        storms(p, vec3(0.52, 0.17, 0.32), vec3(0.99, 0.90, 0.91), col);
         spec = 0.08;
       } else if (uType == 8) {
         // 说唱 · 金链星球：红褐色的沙地和深色峡谷，脖子上挂着一条金链子

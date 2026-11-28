@@ -23,6 +23,9 @@ const GALAXY_REFRESH_DELAY_MS = 400
 const GALAXY_ROUTE_STOPS = 6
 // 星图上最多放几颗未知星球（推荐来的、还没收藏的歌单）
 const GALAXY_GUEST_LIMIT = 12
+// 一颗星球上最多几首歌长成地貌；至少听过这么多遍才算常听
+const GALAXY_LANDMARK_LIMIT = 5
+const GALAXY_LANDMARK_MIN_PLAYS = 3
 const GALAXY_GUEST_RETRY_MS = 60000
 // 卫星（相似推荐）一张一张慢慢要，不一口气把所有歌单都请求一遍
 const GALAXY_MOON_PUMP_MS = 1500
@@ -2292,6 +2295,8 @@ function rebuildTrackPlayTiers() {
 
   state.combinedPlayCounts = combined
   state.trackPlayTiers = buildTrackPlayTierMap(combined)
+  // 星图上常听的歌长成的地貌跟着变
+  scheduleGalaxyRefresh()
 }
 
 function buildTrackPlayTierMap(playCounts) {
@@ -17027,6 +17032,43 @@ function syncGalaxyMoons() {
   view.setMoons(moons)
 }
 
+// 每颗星球上最常听的几首歌长成地貌：听得越多越高。
+// 高度按整个星图里听得最多的那首歌来比，所以常听的歌单山也更高。
+function syncGalaxyLandmarks() {
+  const view = galaxyRuntime.view
+  if (!state.galaxy.open || !view) {
+    return
+  }
+  const playlists = getGalaxyPlaylists()
+  let mostPlayed = 0
+  for (const playlist of playlists) {
+    for (const track of playlist.tracks || []) {
+      mostPlayed = Math.max(mostPlayed, Number(state.combinedPlayCounts.get(track.id) || 0))
+    }
+  }
+  const landmarks = new Map()
+  if (mostPlayed >= GALAXY_LANDMARK_MIN_PLAYS) {
+    const scale = Math.log(1 + mostPlayed)
+    for (const playlist of playlists) {
+      const tracks = playlist.tracks || []
+      const ranked = tracks
+        .map((track) => ({ trackId: track.id, plays: Number(state.combinedPlayCounts.get(track.id) || 0) }))
+        .filter((item) => item.plays >= GALAXY_LANDMARK_MIN_PLAYS)
+        .sort((left, right) => right.plays - left.plays || left.trackId - right.trackId)
+        // 歌少的星球少长几座，不然满地都是
+        .slice(0, Math.min(GALAXY_LANDMARK_LIMIT, Math.max(1, Math.floor(tracks.length / 4))))
+      if (ranked.length) {
+        landmarks.set(playlist.id, ranked.map((item) => ({
+          trackId: item.trackId,
+          // 取成 0.05 一档：多听一两遍不用把山重新捏一遍
+          level: Math.round((Math.log(1 + item.plays) / scale) * 20) / 20,
+        })))
+      }
+    }
+  }
+  view.setLandmarks(landmarks)
+}
+
 // 正在试听的那颗卫星：哪张歌单的、哪首歌
 function getGalaxyAuditionMoon() {
   if (state.queueMode !== 'recommendation') {
@@ -17127,7 +17169,7 @@ function renderGalaxyPlanetBar(node) {
     refs.galaxyOpenWallBtn.disabled = subscribing
     return
   }
-  refs.galaxyHint.textContent = '点一个地点，从那首歌开始播 · 右键一首歌有更多操作 · 点旁边的卫星，试听还没收进来的相似歌曲 · Esc 回星图'
+  refs.galaxyHint.textContent = '点一个地点，从那首歌开始播 · 隆起来的地貌是这里你最常听的歌，听得越多越高 · 右键一首歌有更多操作 · 点旁边的卫星，试听相似的歌 · Esc 回星图'
   refs.galaxyPlanetMeta.innerHTML = `${formatNumber(node.trackCount)} 首 · ${renderGalaxyStyleLabel(node.style)}`
   refs.galaxyOpenWallBtn.textContent = '在歌单墙里看'
   refs.galaxyOpenWallBtn.disabled = false
@@ -17192,6 +17234,7 @@ function refreshGalaxyView({ animate = true } = {}) {
   }
 
   syncGalaxyMoons()
+  syncGalaxyLandmarks()
   syncGalaxyHighlight()
   syncGalaxyPlayback()
   renderGalaxyMoonBar()

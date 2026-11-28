@@ -3636,4 +3636,33 @@ test.describe('playlist galaxy', () => {
     await page.fill('#search-input', '')
     await page.waitForFunction(() => window.__galaxyHighlightCalls.at(-1) === null)
   })
+
+  test('grows landforms where the most played tracks of a planet are, and they can still be clicked', async ({ page }) => {
+    await waitForWall(page, GALAXY_PAGE_URL)
+    await page.click('#galaxy-btn')
+    await settleGalaxy(page)
+    expect(await page.evaluate(() => galaxyRuntime.view.getLandmarkTrackIds(340))).toEqual([])
+
+    // 听得多的排前面；只听过一两遍的不算常听
+    const ids = await page.evaluate(() => {
+      const tracks = getPlaylistById(340).tracks.map((track) => track.id)
+      state.localPlayCounts = new Map([[tracks[2], 40], [tracks[5], 120], [tracks[7], 9], [tracks[9], 1]])
+      rebuildTrackPlayTiers()
+      return tracks
+    })
+    await page.waitForFunction(() => galaxyRuntime.view.getLandmarkTrackIds(340).length === 3, null, { timeout: 30000 })
+    expect(await page.evaluate(() => galaxyRuntime.view.getLandmarkTrackIds(340))).toEqual([ids[5], ids[2], ids[7]])
+    expect(await page.evaluate(() => galaxyRuntime.view.getLandmarkTrackIds(-951))).toEqual([])
+
+    // 飞过去点听得最多的那首：从它开始播
+    await page.evaluate(() => galaxyRuntime.view.enterPlanet(340))
+    await settleGalaxy(page)
+    await expect(page.locator('#galaxy-hint')).toContainText('听得越多越高')
+    await page.evaluate((trackId) => galaxyRuntime.view.faceSpot(340, trackId), ids[5])
+    await settleGalaxy(page)
+    const spot = await page.evaluate((trackId) => galaxyRuntime.view.getSpotScreenPoint(340, trackId), ids[5])
+    await page.mouse.move(spot.x, spot.y)
+    await page.mouse.click(spot.x, spot.y)
+    await page.waitForFunction((trackId) => state.currentTrackId === trackId, ids[5])
+  })
 })

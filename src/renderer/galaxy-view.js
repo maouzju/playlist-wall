@@ -47,6 +47,8 @@
   const MOON_PICK_MIN_RADIUS = 10
   const MOON_ORBIT_INNER = 2.1
   const MOON_ORBIT_OUTER = 2.6
+  // 一颗星球上最多几首歌长成地貌（和 PLANET_FRAGMENT 里 uStorms 的长度一致）
+  const LANDMARK_LIMIT = 5
 
   const clamp = (value, min, max) => Math.min(max, Math.max(min, value))
   const clamp01 = (value) => clamp(value, 0, 1)
@@ -107,6 +109,7 @@
     let hoverSpot = null
     let hoverMoon = null
     let moonData = new Map()
+    let landmarkData = new Map()
     // 鼠标在哪颗星球的哪个位置：那一小片的地点会被照亮
     const spotlight = { nodeId: null, x: 0, y: 0 }
     let lastPointerPosition = null
@@ -555,6 +558,8 @@
       link: new THREE.TorusGeometry(1, 0.26, 6, 14),
       petal: new THREE.CircleGeometry(1, 14),
       ball: new THREE.SphereGeometry(1, 14, 10),
+      pyramid: new THREE.ConeGeometry(1, 1, 4).translate(0, 0.5, 0),
+      mesa: new THREE.CylinderGeometry(0.42, 1, 1, 8).translate(0, 0.5, 0),
       curtain: new THREE.CylinderGeometry(1.16, 1, 1, 72, 1, true).translate(0, 0.5, 0),
     }
 
@@ -866,6 +871,7 @@
           uDim: { value: 1 },
           uLightDir: shared.uLightDir,
           uAtmo: { value: atmosphere },
+          uStorms: { value: Array.from({ length: LANDMARK_LIMIT }, () => new THREE.Vector4()) },
         },
         vertexShader: shaders.PLANET_VERTEX,
         fragmentShader: shaders.PLANET_FRAGMENT,
@@ -911,8 +917,187 @@
       node.screen = { x: 0, y: 0, depth: 1, radius: 0 }
       node.worldQuaternion = new THREE.Quaternion()
       node.moons = null
+      node.landmarks = null
       syncNodeMoons(node)
+      syncLandmarks(node)
     }
+
+    // ---------- 地貌 ----------
+    // 每颗星球上最常听的几首歌，在自己的地点上长成地貌，听得越多越高（气态星球是风暴眼，越多越大）。
+    // 长什么跟着星球走：岩浆星球是火山，沙漠星球是金字塔，城市星球是信号塔，白瓷星球是方尖碑，其余是山。
+
+    const LANDMARK_STYLES = {
+      rock: { kind: 'volcano', body: [0.15, 0.12, 0.11], cap: [1, 0.42, 0.1], glow: 1.15 },
+      electronic: { kind: 'tower', body: [0.34, 0.4, 0.52], cap: [0.3, 0.9, 1], glow: 1 },
+      folk: { kind: 'peak', body: [0.36, 0.33, 0.29], cap: [0.93, 0.95, 0.98], glow: 0 },
+      pop: { kind: 'peak', body: [0.38, 0.35, 0.31], cap: [0.93, 0.95, 0.98], glow: 0 },
+      ost: { kind: 'peak', body: [0.17, 0.16, 0.32], cap: [0.42, 0.88, 0.95], glow: 0.55 },
+      unknown: { kind: 'peak', body: [0.34, 0.34, 0.35], cap: [0.52, 0.52, 0.54], glow: 0 },
+      hiphop: { kind: 'pyramid', body: [0.7, 0.5, 0.33], cap: [0.95, 0.72, 0.25], glow: 0.3 },
+      classical: { kind: 'obelisk', body: [0.9, 0.89, 0.86], cap: [0.92, 0.7, 0.28], glow: 0.3, ambient: 0.45 },
+      jazz: { kind: 'storm' },
+      ambient: { kind: 'storm' },
+      anime: { kind: 'storm' },
+    }
+    const LANDMARK_BASE = 0.985
+
+    function setLandmarks(next) {
+      landmarkData = next instanceof Map ? next : new Map()
+      for (const node of nodes.values()) syncLandmarks(node)
+      requestFrame()
+    }
+
+    function disposeLandmarks(node) {
+      const landmarks = node.landmarks
+      if (!landmarks) return
+      for (const mesh of landmarks.meshes) {
+        node.mesh.remove(mesh)
+        mesh.dispose()
+      }
+      for (const material of landmarks.materials) material.dispose()
+      for (const storm of node.material.uniforms.uStorms.value) storm.set(0, 0, 0, 0)
+      node.landmarks = null
+    }
+
+    function syncLandmarks(node) {
+      const styleId = node.style?.id || 'unknown'
+      const style = LANDMARK_STYLES[styleId] || LANDMARK_STYLES.unknown
+      const surface = getSurface(node)
+      const total = surface.tracks.length
+      const entries = []
+      for (const entry of (node.guest ? [] : landmarkData.get(node.id) || [])) {
+        const index = surface.indexById.get(entry.trackId)
+        if (index !== undefined && entries.length < LANDMARK_LIMIT) entries.push({ index, level: clamp(entry.level, 0, 1) })
+      }
+      const key = `${total}|${entries.map((entry) => `${entry.index}:${entry.level.toFixed(2)}`).join(',')}`
+      if (node.landmarks && node.landmarks.key === key) return
+      disposeLandmarks(node)
+      // 地点的白点要跟着挪到山顶上
+      disposeSpots(node.id)
+      const landmarks = { key, meshes: [], materials: [], lifts: new Map(), order: entries.map((entry) => entry.index) }
+      node.landmarks = landmarks
+      if (!entries.length) return
+
+      if (style.kind === 'storm') {
+        entries.forEach((entry, order) => {
+          const point = layout.surfacePoint(entry.index, total)
+          node.material.uniforms.uStorms.value[order].set(point.x, point.y, point.z, 0.085 + 0.1 * entry.level)
+        })
+        return
+      }
+
+      const random = createRandom(hashId(node.id) ^ 0x51ed270b)
+      const between = (min, max) => min + (max - min) * random()
+      const spacing = layout.surfaceSpacing(total)
+      const bodies = []
+      const caps = []
+      const direction = new THREE.Vector3()
+      const side = new THREE.Vector3()
+      const lean = new THREE.Vector3()
+      // 底面在球面上 direction 方向、离球心 from 处，朝外长
+      const standing = (from, width, height, twist, tint) => ({
+        matrix: new THREE.Matrix4().compose(
+          direction.clone().multiplyScalar(from),
+          new THREE.Quaternion().setFromUnitVectors(UP, direction).multiply(new THREE.Quaternion().setFromAxisAngle(UP, twist)),
+          new THREE.Vector3(width, height, width)
+        ),
+        tint,
+      })
+      let bodyGeometry = featureGeometry.cone
+      let capGeometry = featureGeometry.cone
+      for (const entry of entries) {
+        const point = layout.surfacePoint(entry.index, total)
+        direction.set(point.x, point.y, point.z)
+        const height = 0.07 + 0.13 * entry.level
+        const twist = between(0, 6.28)
+        const shade = between(0.9, 1.1)
+        const body = style.body.map((value) => value * shade)
+        let top = height
+        if (style.kind === 'volcano') {
+          bodyGeometry = featureGeometry.mesa
+          capGeometry = featureGeometry.mesa
+          const width = Math.min(height * 1.05, Math.max(0.07, spacing * 1.4))
+          top = height * 0.8
+          bodies.push(standing(LANDMARK_BASE, width, top, twist, body))
+          // 火山口里的岩浆
+          caps.push(standing(LANDMARK_BASE + top - 0.004, width * 0.4, 0.012, twist, style.cap))
+        } else if (style.kind === 'pyramid') {
+          bodyGeometry = featureGeometry.pyramid
+          capGeometry = featureGeometry.pyramid
+          const width = height * 0.95
+          bodies.push(standing(LANDMARK_BASE, width, height, twist, body))
+          // 金顶
+          caps.push(standing(LANDMARK_BASE + height * 0.72, width * 0.3, height * 0.3, twist, style.cap))
+        } else if (style.kind === 'obelisk') {
+          // 方尖碑：一根方柱，顶上一个金色的尖
+          bodyGeometry = featureGeometry.bar
+          capGeometry = featureGeometry.pyramid
+          top = height * 1.35
+          const width = top * 0.26
+          bodies.push(standing(LANDMARK_BASE, width * 1.7, top * 0.07, twist, body))
+          bodies.push(standing(LANDMARK_BASE, width, top * 0.84, twist, body))
+          caps.push(standing(LANDMARK_BASE + top * 0.84, width * 0.72, top * 0.16, twist + Math.PI / 4, style.cap))
+        } else if (style.kind === 'tower') {
+          bodyGeometry = featureGeometry.bar
+          capGeometry = featureGeometry.bar
+          top = height * 1.5
+          bodies.push(standing(LANDMARK_BASE, 0.07, top * 0.14, twist, body))
+          bodies.push(standing(LANDMARK_BASE, 0.034, top, twist, body))
+          // 塔身上两道灯、塔顶一盏
+          caps.push(standing(LANDMARK_BASE + top * 0.45, 0.042, 0.01, twist, style.cap))
+          caps.push(standing(LANDMARK_BASE + top * 0.72, 0.042, 0.01, twist, style.cap))
+          caps.push(standing(LANDMARK_BASE + top, 0.046, 0.03, twist, style.cap))
+          top += 0.03
+        } else {
+          // 山：一座主峰带两座矮一点的副峰，主峰顶上是雪（原声星球是发光的矿脉）
+          const width = Math.min(height * 0.85, Math.max(0.06, spacing * 1.3))
+          bodies.push(standing(LANDMARK_BASE, width, height, twist, body))
+          caps.push(standing(LANDMARK_BASE + height * 0.6, width * 0.43, height * 0.42, twist, style.cap))
+          side.crossVectors(direction, Math.abs(direction.y) > 0.9 ? lean.set(1, 0, 0) : UP).normalize().applyAxisAngle(direction, twist)
+          const main = direction.clone()
+          for (const turn of [1, -1]) {
+            direction.copy(main).addScaledVector(side, turn * width * between(0.6, 0.85)).normalize()
+            const scale = between(0.5, 0.72)
+            bodies.push(standing(LANDMARK_BASE, width * scale * 1.05, height * scale, twist + turn, body.map((value) => value * 0.92)))
+          }
+          direction.copy(main)
+        }
+        landmarks.lifts.set(entry.index, LANDMARK_BASE + top + 0.012)
+      }
+
+      const solid = (glow) => {
+        const material = new THREE.ShaderMaterial({
+          uniforms: {
+            uColor: { value: new THREE.Vector3(1, 1, 1) },
+            uEmissive: { value: new THREE.Vector3(glow, glow, glow) },
+            uSpec: { value: 0.08 },
+            uFlat: { value: 1 },
+            uPulse: { value: 0 },
+            uSeed: { value: 0 },
+            uTime: shared.uTime,
+            uLightDir: shared.uLightDir,
+            uDim: node.material.uniforms.uDim,
+          },
+          vertexShader: shaders.FEATURE_VERTEX,
+          fragmentShader: shaders.FEATURE_FRAGMENT,
+        })
+        landmarks.materials.push(material)
+        return material
+      }
+      for (const [geometry, material, items] of [[bodyGeometry, solid(style.ambient || 0.08), bodies], [capGeometry, solid(Math.max(style.glow, 0.08)), caps]]) {
+        const mesh = new THREE.InstancedMesh(geometry, material, items.length)
+        items.forEach((item, index) => {
+          mesh.setMatrixAt(index, item.matrix)
+          mesh.setColorAt(index, featureColor.setRGB(...item.tint))
+        })
+        mesh.frustumCulled = false
+        node.mesh.add(mesh)
+        landmarks.meshes.push(mesh)
+      }
+    }
+
+    // 第 index 首歌的地点离球心多远（星球半径为 1）：长了地貌的在顶上
+    const spotLift = (node, index, fallback) => (node.landmarks && node.landmarks.lifts.get(index)) || fallback
 
     // ---------- 卫星 ----------
     // 绕着星球转的小卫星 = 跟这张歌单相似、但还没收进来的歌。
@@ -1057,6 +1242,7 @@
     function disposePlanet(node) {
       disposeSpots(node.id)
       disposeMoons(node)
+      if (node.mesh && node.material) disposeLandmarks(node)
       if (node.group) scene.remove(node.group)
       for (const mesh of node.features?.meshes || []) mesh.dispose()
       for (const material of node.disposables || []) material.dispose()
@@ -1114,6 +1300,7 @@
         nodes.delete(id)
       }
       for (const id of [...spotCache.keys()]) disposeSpots(id)
+      for (const node of nodes.values()) syncLandmarks(node)
       order = [...nodes.values()].sort((left, right) => right.r - left.r)
       links = (galaxy.links || []).filter((link) => nodes.has(link.a) && nodes.has(link.b))
       if (hoverId !== null && !nodes.has(hoverId)) setHover(null)
@@ -1212,9 +1399,10 @@
       const positions = new Float32Array(total * 3)
       for (let index = 0; index < total; index += 1) {
         const point = layout.surfacePoint(index, total)
-        positions[index * 3] = point.x * 1.006
-        positions[index * 3 + 1] = point.y * 1.006
-        positions[index * 3 + 2] = point.z * 1.006
+        const lift = spotLift(node, index, 1.006)
+        positions[index * 3] = point.x * lift
+        positions[index * 3 + 1] = point.y * lift
+        positions[index * 3 + 2] = point.z * lift
       }
       const geometry = new THREE.BufferGeometry()
       geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
@@ -1881,7 +2069,7 @@
         return out.set(point.x, point.y, point.z).applyQuaternion(node.worldQuaternion)
       }
       const screenOf = (index) => {
-        const projected = projectSurface(node, directionOf(index, markDirection))
+        const projected = projectSurface(node, directionOf(index, markDirection), spotLift(node, index, 1.01))
         return projected ? { x: projected.x, y: projected.y, facing: projected.facing } : null
       }
 
@@ -2012,6 +2200,14 @@
         pushLabel(index, { forced: false, withArtist: false, maxWidth: Math.round(150 * scale), strength: 0.9, extra: 6 })
         written.add(index)
       }
+      // 长了地貌的那几首：到了星球跟前就写上名字，像地图上的山名
+      if (node.id === enteredId && node.landmarks) {
+        for (const index of node.landmarks.order) {
+          if (written.has(index)) continue
+          pushLabel(index, { forced: false, withArtist: false, maxWidth: Math.round(150 * scale), strength: 0.9, extra: 5 })
+          written.add(index)
+        }
+      }
       if (node.id === enteredId && spacing >= 92 * scale) {
         const maxWidth = clamp(spacing - 10, 40, Math.round(140 * scale))
         for (let index = 0; index < total; index += 1) {
@@ -2119,6 +2315,18 @@
       const origin = camera.position
       const direction = v1.set((x / viewport.width) * 2 - 1, 1 - (y / viewport.height) * 2, 0.5)
         .unproject(camera).sub(origin).normalize()
+      // 山顶比球面高，从侧面看会偏出去一截：先看鼠标是不是指着哪座山的顶
+      if (node.landmarks && node.landmarks.lifts.size) {
+        const peakReach = clamp(node.screen.radius * layout.surfaceSpacing(total) * 0.5, 7, 16 * uiScale)
+        node.mesh.getWorldQuaternion(q1)
+        for (const [index, lift] of node.landmarks.lifts) {
+          const point = layout.surfacePoint(index, total)
+          const projected = projectSurface(node, v2.set(point.x, point.y, point.z).applyQuaternion(q1), lift)
+          if (projected && Math.hypot(projected.x - x, projected.y - y) <= peakReach) {
+            return { playlistId: node.id, index, trackId: surface.tracks[index].id }
+          }
+        }
+      }
       const center = v2.set(node.cx, node.cy, node.cz)
       const toCenter = v3.copy(center).sub(origin)
       const along = toCenter.dot(direction)
@@ -2426,6 +2634,7 @@
     return {
       setData,
       setMoons,
+      setLandmarks,
       setHighlight,
       setPlayback,
       refreshTheme,
@@ -2464,7 +2673,7 @@
         if (index === undefined) return null
         refreshNodeScreen(node)
         scene.updateMatrixWorld()
-        const projected = projectSurface(node, getSpotDirection(node, index, new THREE.Vector3()), 1)
+        const projected = projectSurface(node, getSpotDirection(node, index, new THREE.Vector3()), spotLift(node, index, 1))
         if (!projected) return null
         const rect = overlay.getBoundingClientRect()
         return { x: rect.left + projected.x, y: rect.top + projected.y }
@@ -2481,6 +2690,11 @@
         }
       },
       getMoonTrackIds: (id) => (nodes.get(id)?.moons?.items || []).map((item) => item.track.id),
+      // 这颗星球上长成地貌的歌，从听得最多的排起
+      getLandmarkTrackIds(id) {
+        const node = nodes.get(id)
+        return node && node.landmarks ? node.landmarks.order.map((index) => getSurface(node).tracks[index].id) : []
+      },
       isGuest: (id) => Boolean(nodes.get(id)?.guest),
       isAnimating: () => Boolean(moveAnimation || cameraAnimation || ship.flight),
       getShip: () => ({
