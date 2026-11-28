@@ -27,6 +27,8 @@
   // 三个方向摊开的比例：横向最宽（屏幕是横的），高度和纵深一样。
   // 纵深不能比高度收得更紧，否则歌单少的时候会被压成一张平面，转起来就不像 3D 了
   const AXIS_SPREAD = [1.6, 1, 1]
+  // 排版时每颗星球按自己半径的两倍占地方：星球之间隔着大片空，才像太空，不会挤成一堆球
+  const ORBIT_ROOM = 2
   const FULL_ITERATIONS = 420
   const WARM_ITERATIONS = 160
   const WARM_START_COVERAGE = 0.6
@@ -150,7 +152,7 @@
 
   function radiusForTrackCount(trackCount) {
     const count = Math.max(0, Number(trackCount) || 0)
-    return Math.max(11, Math.min(46, 7 + 1.5 * Math.sqrt(count)))
+    return Math.max(5.5, Math.min(23, 3.5 + 0.75 * Math.sqrt(count)))
   }
 
   // 第 1 步：每张歌单的原始统计
@@ -643,6 +645,7 @@
     const { stats, artistDisplayNames } = collectPlaylistStats(source)
     const { similarity, artistIdf } = buildSimilarity(stats)
     const radii = stats.map((stat) => radiusForTrackCount(stat.trackCount))
+    const rooms = radii.map((radius) => radius * ORBIT_ROOM)
     const rankedNeighbors = stats.map((_, index) => rankNeighbors(similarity, count, index))
     const styles = detectStyles(stats, rankedNeighbors)
 
@@ -683,14 +686,14 @@
         if (hasPrevious[index]) return
         const anchor = rankedNeighbors[index].find((neighbor) => hasPrevious[neighbor.index])
         const angle = ((index * 137.5) % 360) * (Math.PI / 180)
-        const offset = anchor ? radii[index] + radii[anchor.index] + 12 : 0
+        const offset = anchor ? rooms[index] + rooms[anchor.index] + 12 : 0
         points[0][index] = (anchor ? points[0][anchor.index] : 0) + Math.cos(angle) * offset
         points[1][index] = (anchor ? points[1][anchor.index] : 0) + Math.sin(angle) * offset
         points[2][index] = (anchor ? points[2][anchor.index] : 0) + Math.sin(angle * 2) * offset * 0.5
       })
     } else if (count > 3) {
       const initial = computeInitialPositions(similarity, count)
-      const averageRadius = radii.reduce((sum, radius) => sum + radius, 0) / count
+      const averageRadius = rooms.reduce((sum, radius) => sum + radius, 0) / count
       const spread = (averageRadius * 2.4 + 26) * Math.cbrt(count) * 2.2
       for (let axis = 0; axis < 3; axis += 1) {
         for (let index = 0; index < count; index += 1) {
@@ -708,7 +711,7 @@
     if (!(options.settled && coverage === 1)) {
       runForceLayout({
         points,
-        radii,
+        radii: rooms,
         edges,
         iterations: warmStart ? WARM_ITERATIONS : FULL_ITERATIONS,
         startTemperature: warmStart ? 0.25 : 1,

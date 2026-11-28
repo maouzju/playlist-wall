@@ -29,6 +29,9 @@
   const SPACE_COLOR = 0x04050a
   const SPOT_CACHE_LIMIT = 8
   const CLEAR_SAMPLES = 96
+  // 飞到星球跟前时，星球的半径占画面高度的多少：四周要留出一圈黑的太空
+  const PLANET_VIEW_RATIO = 0.3
+  const HALO_SCALE = 1.09
   const RING_INNER = 1.32
   const RING_OUTER = 1.85
   const IDLE_FRAME_MS = 31
@@ -136,14 +139,14 @@
 
     const linkLines = new THREE.LineSegments(
       new THREE.BufferGeometry(),
-      new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false })
+      new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.42, blending: THREE.AdditiveBlending, depthWrite: false })
     )
     linkLines.frustumCulled = false
     scene.add(linkLines)
 
     const focusLines = new THREE.LineSegments(
       new THREE.BufferGeometry(),
-      new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false })
+      new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.5, blending: THREE.AdditiveBlending, depthWrite: false })
     )
     focusLines.frustumCulled = false
     scene.add(focusLines)
@@ -174,35 +177,46 @@
     trail.visible = false
     scene.add(trail)
 
+    // 远处的星星：绝大多数又小又暗，只有少数几颗亮的；一半沿一条斜着的银河带聚拢，天空才有疏有密
     function buildStars() {
-      const count = 1500
+      const count = 3600
       const positions = new Float32Array(count * 3)
-      const colors = new Float32Array(count * 3)
+      const tints = new Float32Array(count * 3)
+      const sizes = new Float32Array(count)
       let seed = 1234567
       const random = () => {
         seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
         return seed / 4294967296
       }
+      const bandCos = Math.cos(0.55)
+      const bandSin = Math.sin(0.55)
       for (let index = 0; index < count; index += 1) {
-        const y = random() * 2 - 1
+        const inBand = random() < 0.5
+        const y = inBand ? clamp((random() + random() + random() - 1.5) * 0.32, -1, 1) : random() * 2 - 1
         const angle = random() * Math.PI * 2
         const ring = Math.sqrt(1 - y * y)
-        positions[index * 3] = Math.cos(angle) * ring * 2500
-        positions[index * 3 + 1] = y * 2500
+        const x = Math.cos(angle) * ring
+        positions[index * 3] = (x * bandCos - y * bandSin) * 2500
+        positions[index * 3 + 1] = (x * bandSin + y * bandCos) * 2500
         positions[index * 3 + 2] = Math.sin(angle) * ring * 2500
-        const brightness = 0.25 + Math.pow(random(), 3) * 0.75
+        const bright = Math.pow(random(), 6)
+        const level = 0.14 + bright * 0.86
         const tint = random()
-        colors[index * 3] = brightness * (tint > 0.8 ? 1 : 0.86)
-        colors[index * 3 + 1] = brightness * 0.9
-        colors[index * 3 + 2] = brightness * (tint < 0.25 ? 1 : 0.88)
+        tints[index * 3] = level * (tint > 0.85 ? 1 : 0.88)
+        tints[index * 3 + 1] = level * 0.9
+        tints[index * 3 + 2] = level * (tint < 0.3 ? 1 : 0.86)
+        sizes[index] = 1.1 + bright * 2.3
       }
       const geometry = new THREE.BufferGeometry()
       geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
-      geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3))
-      const points = new THREE.Points(geometry, new THREE.PointsMaterial({
-        size: 1.6,
-        sizeAttenuation: false,
-        vertexColors: true,
+      geometry.setAttribute('tint', new THREE.BufferAttribute(tints, 3))
+      geometry.setAttribute('size', new THREE.BufferAttribute(sizes, 1))
+      const points = new THREE.Points(geometry, new THREE.ShaderMaterial({
+        uniforms: { uScale: { value: 1 } },
+        vertexShader: shaders.STAR_VERTEX,
+        fragmentShader: shaders.STAR_FRAGMENT,
+        blending: THREE.AdditiveBlending,
+        transparent: true,
         depthWrite: false,
       }))
       points.frustumCulled = false
@@ -291,6 +305,7 @@
       viewport.height = height
       viewport.dpr = dpr
       renderer.setPixelRatio(dpr)
+      stars.material.uniforms.uScale.value = dpr
       renderer.setSize(width, height, false)
       overlay.width = Math.round(width * dpr)
       overlay.height = Math.round(height * dpr)
@@ -349,7 +364,7 @@
     }
 
     function planetDistance(node) {
-      const targetRadius = clamp((viewport.height - 110 * uiScale) * 0.36, 130, viewport.width * 0.3)
+      const targetRadius = clamp((viewport.height - 110 * uiScale) * PLANET_VIEW_RATIO, 130, viewport.width * 0.3)
       return (node.r * viewport.height) / (2 * TAN_V * targetRadius)
     }
 
@@ -520,7 +535,10 @@
       const seed = (hash % 997) / 9.97
       const randomA = ((hash >>> 8) % 1000) / 1000
       const randomB = ((hash >>> 18) % 1000) / 1000
+      // 大气的颜色：风格色往冷白里兑一半，不那么艳
       const atmosphere = hexToVector(THREE, shaders.STYLE_COLORS[styleId] || shaders.STYLE_COLORS.unknown)
+        .lerp(new THREE.Vector3(0.62, 0.74, 0.92), 0.5)
+      const haloScale = styleId === 'unknown' ? 1.03 : HALO_SCALE
 
       const group = new THREE.Group()
       group.rotation.set(styleId === 'classical' ? 0.28 + randomB * 0.3 : (randomB - 0.5) * 0.5, 0, (randomA - 0.5) * 0.9)
@@ -531,6 +549,7 @@
           uSeed: { value: seed },
           uTime: shared.uTime,
           uOctaves: { value: 3 },
+          uDetail: { value: 0 },
           uDim: { value: 1 },
           uLightDir: shared.uLightDir,
           uAtmo: { value: atmosphere },
@@ -543,7 +562,12 @@
       group.add(mesh)
 
       const haloMaterial = new THREE.ShaderMaterial({
-        uniforms: { uColor: { value: atmosphere }, uDim: material.uniforms.uDim },
+        uniforms: {
+          uColor: { value: atmosphere },
+          uLightDir: shared.uLightDir,
+          uEdge: { value: Math.sqrt(1 - 1 / (haloScale * haloScale)) },
+          uDim: material.uniforms.uDim,
+        },
         vertexShader: shaders.HALO_VERTEX,
         fragmentShader: shaders.HALO_FRAGMENT,
         side: THREE.BackSide,
@@ -552,7 +576,7 @@
         depthWrite: false,
       })
       const halo = new THREE.Mesh(sphereGeometry, haloMaterial)
-      halo.scale.setScalar(styleId === 'unknown' ? 1.08 : 1.2)
+      halo.scale.setScalar(haloScale)
       group.add(halo)
 
       let ringMaterial = null
@@ -1033,9 +1057,9 @@
       updateCameraAnimation(now)
       applyCamera()
       stars.position.copy(camera.position)
-      // 光从镜头的左上方打过来，转到哪个角度星球都是亮面朝着你
+      // 光从镜头的左侧偏上打过来：转到哪个角度，星球都是左边亮、右下一弯是暗的
       shared.uLightDir.value.copy(camera.position).sub(cam.target).normalize()
-        .addScaledVector(camRight, -0.75).addScaledVector(camUp, 0.6).normalize()
+        .addScaledVector(camRight, -1.25).addScaledVector(camUp, 0.55).normalize()
 
       const focus = getFocusSet()
       let spotFading = false
@@ -1055,6 +1079,7 @@
         node.material.uniforms.uDim.value = node.dim * (0.25 + 0.75 * node.appear)
         const radius = node.screen.radius
         node.material.uniforms.uOctaves.value = radius < 18 ? 2 : radius < 60 ? 3 : radius < 170 ? 4 : 5
+        node.material.uniforms.uDetail.value = smoothstep(45, 150, radius)
 
         const lit = spotlight.nodeId === node.id
         if (lit) {
@@ -1094,7 +1119,7 @@
 
       const shipMoving = updateShip(now, dt)
       updateFocusLines()
-      linkLines.material.opacity = focus ? 0.22 : 0.55
+      linkLines.material.opacity = focus ? 0.18 : 0.42
       renderer.render(scene, camera)
       drawOverlay(focus)
       syncEntered()
@@ -1258,7 +1283,7 @@
         if (!forced && radius < 4) continue
         const label = getLabel(node.name || '', maxLabelWidth)
         // 名字先放星球下面，被挡住就换到上面，两边都放不下才不写
-        const halo = radius * (node.style?.id === 'classical' ? 0.22 : 0.12)
+        const halo = radius * (node.style?.id === 'classical' ? 0.22 : 0.05)
         let rect = null
         let blocked = true
         for (const top of [y + radius + halo + 4, y - radius - halo - 3 - labelHeight]) {
@@ -1503,19 +1528,21 @@
 
     function drawNeighborChips() {
       for (const chip of chips) {
-        const color = shaders.STYLE_COLORS[chip.node.style?.id] || shaders.STYLE_COLORS.unknown
-        const gradient = context.createRadialGradient(chip.x - chip.r * 0.35, chip.y - chip.r * 0.35, chip.r * 0.1, chip.x, chip.y, chip.r)
-        gradient.addColorStop(0, '#ffffff')
-        gradient.addColorStop(0.35, color)
-        gradient.addColorStop(1, 'rgba(4, 5, 10, 1)')
+        const tone = hexToVector(THREE, shaders.STYLE_COLORS[chip.node.style?.id] || shaders.STYLE_COLORS.unknown)
+          .lerp(v1.set(0.5, 0.52, 0.58), 0.45)
+        const shade = (level) => `rgb(${[tone.x, tone.y, tone.z].map((value) => Math.round(value * level * 255)).join(', ')})`
+        const gradient = context.createRadialGradient(chip.x - chip.r * 0.45, chip.y - chip.r * 0.35, chip.r * 0.2, chip.x - chip.r * 0.2, chip.y - chip.r * 0.15, chip.r * 1.25)
+        gradient.addColorStop(0, shade(0.95))
+        gradient.addColorStop(0.55, shade(0.6))
+        gradient.addColorStop(1, shade(0.08))
         context.globalAlpha = 1
         context.setLineDash([])
         context.fillStyle = gradient
         context.beginPath()
         context.arc(chip.x, chip.y, chip.r, 0, Math.PI * 2)
         context.fill()
-        context.strokeStyle = '#ffffff'
-        context.lineWidth = hoverId === chip.id ? 2.2 : 1.2
+        context.strokeStyle = hoverId === chip.id ? '#ffffff' : 'rgba(255, 255, 255, 0.55)'
+        context.lineWidth = hoverId === chip.id ? 1.8 : 1
         context.stroke()
       }
     }
