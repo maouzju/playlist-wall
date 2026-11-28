@@ -32,6 +32,12 @@
   const RING_INNER = 1.32
   const RING_OUTER = 1.85
   const IDLE_FRAME_MS = 31
+  // 地点（歌）的小点像地图一样分远近：相邻两个地点在屏幕上隔得比 SPOT_HIDE_SPACING 还近就不画，
+  // 隔到 SPOT_SHOW_SPACING 以上才全亮。几千首歌的星球平时是干净的，鼠标照到哪、哪一小片才亮。
+  const SPOT_HIDE_SPACING = 28
+  const SPOT_SHOW_SPACING = 60
+  const SPOT_CORE_RATIO = 0.42
+  const POINTER_ACTIVE_MS = 320
   const BACKGROUND_FRAME_MS = 95
 
   const clamp = (value, min, max) => Math.min(max, Math.max(min, value))
@@ -91,6 +97,10 @@
     let cameraAnimation = null
     let hoverId = null
     let hoverSpot = null
+    // 鼠标在哪颗星球的哪个位置：那一小片的地点会被照亮
+    const spotlight = { nodeId: null, x: 0, y: 0 }
+    let lastPointerPosition = null
+    let lastPointerMoveTime = 0
     let highlightIds = null
     let enteredId = null
     let cameraTouched = false
@@ -104,6 +114,7 @@
     let labelFont = ''
     let fitDistance = 1200
     let linkHighlightKey = ''
+    let spotTransition = false
     let playback = { playlistId: null, trackId: null, upcoming: [], playing: false }
 
     const v1 = new THREE.Vector3()
@@ -477,6 +488,8 @@
       const node = nodes.get(id)
       if (!node) return false
       cameraTouched = true
+      spotlight.nodeId = null
+      hoverSpot = null
       setHover(null)
       // 默认从现在这个角度飞过去；这颗星球正在播的话，转到正在播的那首歌朝着镜头
       const desired = orbitDirection(cam.yaw, cam.pitch, new THREE.Vector3())
@@ -568,6 +581,9 @@
       node.dim = 1
       node.surfaceAlpha = 0
       node.surface = null
+      node.spotLight = 0
+      node.spotX = 0
+      node.spotY = 0
       node.screen = { x: 0, y: 0, depth: 1, radius: 0 }
       node.worldQuaternion = new THREE.Quaternion()
     }
@@ -694,6 +710,9 @@
       focusLines.geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(points), 3))
     }
 
+    // 地点那粒白点的半径（屏幕像素），跟着地点之间的间隔走
+    const spotCoreRadius = (spacing) => clamp(spacing * 0.055, 1.6, 2.4 * uiScale)
+
     function getSurface(node) {
       let surface = node.surface
       if (!surface) {
@@ -727,7 +746,15 @@
       const geometry = new THREE.BufferGeometry()
       geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
       const material = new THREE.ShaderMaterial({
-        uniforms: { uSize: { value: 6 }, uOpacity: { value: 0 } },
+        uniforms: {
+          uSize: { value: 6 },
+          uOpacity: { value: 0 },
+          uBase: { value: 0 },
+          uLight: { value: 0 },
+          uReach: { value: 0.1 },
+          uAspect: { value: 1 },
+          uPointer: { value: new THREE.Vector2(9, 9) },
+        },
         vertexShader: shaders.SPOT_VERTEX,
         fragmentShader: shaders.SPOT_FRAGMENT,
         transparent: true,
@@ -976,7 +1003,9 @@
       frameHandle = 0
       if (destroyed) return
       // 没人在拖、镜头和飞船也没在飞：每秒画 30 帧就够了（星球慢慢自转），省显卡
+      // 鼠标刚动过、照亮的那一小片还在亮起或熄灭：也全速画，光要跟手
       const busy = pointer || moveAnimation || cameraAnimation || ship.flight
+        || spotTransition || now - lastPointerMoveTime < POINTER_ACTIVE_MS
       // 窗口切到后台（还看得见但没在用）：再降到每秒 10 帧
       const idleGap = document.hasFocus() ? IDLE_FRAME_MS : BACKGROUND_FRAME_MS
       if (!busy && lastFrameTime && now - lastFrameTime < idleGap) {
@@ -1000,6 +1029,7 @@
         updateLinkPositions()
       }
 
+      const cameraWasMoving = Boolean(cameraAnimation)
       updateCameraAnimation(now)
       applyCamera()
       stars.position.copy(camera.position)
@@ -1008,6 +1038,7 @@
         .addScaledVector(camRight, -0.75).addScaledVector(camUp, 0.6).normalize()
 
       const focus = getFocusSet()
+      let spotFading = false
       for (const node of nodes.values()) {
         node.group.position.set(node.cx, node.cy, node.cz)
         node.group.scale.setScalar(node.r * (0.3 + 0.7 * node.appear))
@@ -1025,18 +1056,40 @@
         const radius = node.screen.radius
         node.material.uniforms.uOctaves.value = radius < 18 ? 2 : radius < 60 ? 3 : radius < 170 ? 4 : 5
 
+        const lit = spotlight.nodeId === node.id
+        if (lit) {
+          node.spotX = spotlight.x
+          node.spotY = spotlight.y
+        }
+        node.spotLight += ((lit ? 1 : 0) - node.spotLight) * Math.min(1, dt * 11)
+        if (Math.abs((lit ? 1 : 0) - node.spotLight) > 0.004) spotFading = true
+        else node.spotLight = lit ? 1 : 0
+
         if (node.surfaceAlpha > 0.01) {
-          const spots = ensureSpots(node)
+          const spacing = radius * layout.surfaceSpacing(getSurface(node).tracks.length)
+          const base = smoothstep(SPOT_HIDE_SPACING * uiScale, SPOT_SHOW_SPACING * uiScale, spacing)
+          const shown = base > 0.004 || node.spotLight > 0.004
+          const spots = shown ? ensureSpots(node) : spotCache.get(node.id)
           if (spots) {
-            const spacing = radius * layout.surfaceSpacing(getSurface(node).tracks.length)
-            spots.visible = true
-            spots.material.uniforms.uOpacity.value = node.surfaceAlpha * node.dim
-            spots.material.uniforms.uSize.value = clamp(spacing * 0.42, 3, 11 * uiScale) * viewport.dpr
+            const uniforms = spots.material.uniforms
+            spots.visible = shown
+            uniforms.uOpacity.value = node.surfaceAlpha * node.dim
+            uniforms.uBase.value = base
+            uniforms.uSize.value = (spotCoreRadius(spacing) * 2 * viewport.dpr) / SPOT_CORE_RATIO
+            uniforms.uLight.value = node.spotLight
+            // 照亮的范围跟着疏密走：歌再多的星球，亮起来的也只是鼠标周围二三十个地点。
+            // 凑得很近时正对镜头的这一面会被透视放大，按这一面实际的间隔算
+            const depth = node.screen.depth
+            const facing = spacing * (depth / Math.max(depth - node.r, depth * 0.25))
+            uniforms.uReach.value = (clamp(facing * 3.4, 48 * uiScale, 130 * uiScale) * 2) / viewport.height
+            uniforms.uAspect.value = viewport.width / viewport.height
+            uniforms.uPointer.value.set((node.spotX / viewport.width) * 2 - 1, 1 - (node.spotY / viewport.height) * 2)
           }
         } else if (spotCache.has(node.id)) {
           spotCache.get(node.id).visible = false
         }
       }
+      spotTransition = spotFading
       scene.updateMatrixWorld()
 
       const shipMoving = updateShip(now, dt)
@@ -1046,12 +1099,16 @@
       drawOverlay(focus)
       syncEntered()
       if (hoverId !== null) positionTooltip()
+      // 镜头刚飞到位：飞的过程中鼠标没动过，按它现在停的位置重新认一次指着什么
+      if (cameraWasMoving && !cameraAnimation && !pointer && lastPointerPosition) {
+        updateHover(lastPointerPosition.x, lastPointerPosition.y)
+      }
 
       if (enteredId === null && !cameraAnimation && !pointer && cameraTouched) {
         overview.yaw = cam.yaw
         overview.pitch = cam.pitch
       }
-      if ((active && !document.hidden) || moveAnimation || cameraAnimation || shipMoving) requestFrame()
+      if ((active && !document.hidden) || moveAnimation || cameraAnimation || shipMoving || spotTransition) requestFrame()
     }
 
     function syncEntered() {
@@ -1259,7 +1316,7 @@
       const alpha = node.surfaceAlpha * node.dim
       const radius = node.screen.radius
       const spacing = radius * layout.surfaceSpacing(total)
-      const dot = clamp(spacing * 0.21, 1.5, 5.5 * scale)
+      const dot = spotCoreRadius(spacing)
       node.mesh.getWorldQuaternion(node.worldQuaternion)
       const directionOf = (index, out) => {
         const point = layout.surfacePoint(index, total)
@@ -1333,7 +1390,7 @@
         routeIndexes.forEach((index, stopOrder) => {
           const point2d = screenOf(index)
           if (!point2d) return
-          const ring = Math.min(dot + 3, Math.max(dot + 1, spacing * 0.38))
+          const ring = Math.min(dot + 6, Math.max(dot + 3, spacing * 0.38))
           context.globalAlpha = alpha * Math.max(0.35, 1 - stopOrder * 0.14)
           context.strokeStyle = 'rgba(4, 5, 10, 0.8)'
           context.lineWidth = 4
@@ -1359,8 +1416,8 @@
         context.lineWidth = lineWidth
         context.stroke()
       }
-      if (hoverIndex !== undefined) ringAt(hoverIndex, dot + 5, 2)
-      if (currentIndex !== undefined) ringAt(currentIndex, dot + 8 * scale, 1.6)
+      if (hoverIndex !== undefined) ringAt(hoverIndex, dot + 8, 2)
+      if (currentIndex !== undefined) ringAt(currentIndex, dot + 11 * scale, 1.6)
 
       // 地点名：正在播的、鼠标指着的、接下来三站一定写；地方够大才全写
       const describe = (index, withArtist) => {
@@ -1375,7 +1432,7 @@
         labels.push({
           text: describe(index, withArtist),
           x: point2d.x,
-          top: point2d.y + dot + extra,
+          top: point2d.y + dot + 3 + extra,
           maxWidth,
           forced,
           alpha: alpha * strength * (forced ? 1 : smoothstep(0.15, 0.5, point2d.facing)),
@@ -1593,6 +1650,7 @@
     }
 
     function updateHover(clientX, clientY) {
+      spotlight.nodeId = null
       const chip = pickChip(clientX, clientY)
       if (chip) {
         hoverSpot = null
@@ -1603,9 +1661,14 @@
       const node = pickNode(clientX, clientY)
       if (node && node.surfaceAlpha >= 0.6) {
         // 已经到这颗星球跟前了：指的是地点，不再弹“最像谁”
+        const local = toLocal(clientX, clientY)
+        spotlight.nodeId = node.id
+        spotlight.x = local.x
+        spotlight.y = local.y
         hoverSpot = pickSpot(clientX, clientY, node)
         setHover(null)
         overlay.style.cursor = hoverSpot ? 'pointer' : 'grab'
+        requestFrame()
         return
       }
       hoverSpot = null
@@ -1662,6 +1725,8 @@
     }
 
     function handlePointerMove(event) {
+      lastPointerPosition = { x: event.clientX, y: event.clientY }
+      lastPointerMoveTime = performance.now()
       if (!pointer || pointer.id !== event.pointerId) {
         updateHover(event.clientX, event.clientY)
         return
@@ -1669,6 +1734,7 @@
       if (!pointer.dragging && Math.hypot(event.clientX - pointer.startX, event.clientY - pointer.startY) > DRAG_THRESHOLD) {
         pointer.dragging = true
         hoverSpot = null
+        spotlight.nodeId = null
         setHover(null)
         overlay.style.cursor = 'grabbing'
       }
@@ -1720,8 +1786,11 @@
 
     function handlePointerLeave() {
       if (pointer) return
+      lastPointerPosition = null
       hoverSpot = null
+      spotlight.nodeId = null
       setHover(null)
+      requestFrame()
     }
 
     function handleDoubleClick(event) {

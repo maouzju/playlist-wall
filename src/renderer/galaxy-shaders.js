@@ -294,28 +294,40 @@
     }
   `
 
-  // 星球表面的地点（歌）：白色圆点带一圈暗边，贴近星球边缘时淡掉
+  // 星球表面的地点（歌）：一粒白色小点，外面一圈柔和的暗晕（压在亮色星球上也看得见）。
+  // 像地图一样分远近：地点挤在一起时平时不画（uBase 为 0），只有鼠标照到的那一小片亮起来；
+  // 推近到地点之间松快了才常亮。贴近星球边缘的会挤成一圈，提前淡掉。
   const SPOT_VERTEX = `
     uniform float uSize;
     uniform float uOpacity;
+    uniform float uBase;
+    uniform float uLight;
+    uniform float uReach;
+    uniform float uAspect;
+    uniform vec2 uPointer;
     varying float vAlpha;
     void main() {
       vec4 world = modelMatrix * vec4(position, 1.0);
       vec3 normalW = normalize(mat3(modelMatrix) * position);
       vec3 toCamera = normalize(cameraPosition - world.xyz);
-      vAlpha = smoothstep(0.02, 0.3, dot(normalW, toCamera)) * uOpacity;
       gl_Position = projectionMatrix * viewMatrix * world;
-      gl_PointSize = uSize;
+      vec2 offset = gl_Position.xy / gl_Position.w - uPointer;
+      offset.x *= uAspect;
+      float lit = uLight * (1.0 - smoothstep(0.55, 1.0, length(offset) / uReach));
+      vAlpha = smoothstep(0.08, 0.42, dot(normalW, toCamera)) * uOpacity * max(uBase, lit);
+      gl_PointSize = uSize * (1.0 + 0.5 * lit);
     }
   `
   const SPOT_FRAGMENT = `
     varying float vAlpha;
     void main() {
+      if (vAlpha < 0.01) discard;
       float d = length(gl_PointCoord - 0.5) * 2.0;
-      float alpha = (1.0 - smoothstep(0.82, 1.0, d)) * vAlpha;
+      float core = 1.0 - smoothstep(0.3, 0.46, d);
+      float shade = (1.0 - smoothstep(0.3, 1.0, d)) * 0.4;
+      float alpha = (core + (1.0 - core) * shade) * vAlpha;
       if (alpha < 0.01) discard;
-      vec3 color = mix(vec3(1.0), vec3(0.0), smoothstep(0.5, 0.72, d));
-      gl_FragColor = vec4(color, alpha);
+      gl_FragColor = vec4(mix(vec3(0.02, 0.03, 0.07), vec3(1.0), core), alpha);
     }
   `
 
