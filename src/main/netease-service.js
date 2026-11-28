@@ -148,6 +148,8 @@ const API_RETRY_DELAY_MS = 2000
 const API_TIMEOUT_MESSAGE = '\u8bf7\u6c42\u8d85\u65f6\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5'
 const PLAYBACK_SOURCE_REQUEST_TIMEOUT_MS = 2500
 const PLAYBACK_SOURCE_FALLBACK_CRYPTO = 'weapi'
+// 取播放地址时必须带桌面端 UA：库默认用 iPhone UA 配 pc 设备信息，会被网易云风控拦成 -460。
+const PLAYBACK_SOURCE_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/3.0.18.203152'
 const AUDIO_QUALITY_BEST = 'best'
 const AUDIO_QUALITY_LOSSLESS = 'lossless'
 const AUDIO_QUALITY_EXHIGH = 'exhigh'
@@ -235,6 +237,14 @@ function isRetryableApiError(error) {
 
   return [408, 429, 500, 502, 503, 504].includes(status)
     || /(ETIMEDOUT|ECONNABORTED|ECONNRESET|EAI_AGAIN|ENETUNREACH|socket hang up|timeout)/i.test(details)
+}
+
+// 网易云风控（-460 / -462，「网络环境存在风险」）：换一条路由通常就能过。
+function isRiskControlApiError(error) {
+  return [error, error?.cause].filter(Boolean).some((item) => {
+    const code = Number(item?.body?.code || 0)
+    return code === -460 || code === -462
+  })
 }
 
 function withTimeout(promise, timeoutMs, timeoutMessage = API_TIMEOUT_MESSAGE, signal = null) {
@@ -2406,11 +2416,15 @@ class NeteaseService {
           level,
         }, requestOptions)
       } catch (error) {
-        if (options?.signal?.aborted || isAbortError(error) || !isRetryableApiError(error)) {
+        if (
+          options?.signal?.aborted
+          || isAbortError(error)
+          || (!isRetryableApiError(error) && !isRiskControlApiError(error))
+        ) {
           throw error
         }
 
-        // 主接口偶发挂起时，切到另一个域名的 Web 路由，避免在同一条坏连接上重复等待。
+        // 主接口偶发挂起或被风控拦截时，切到另一个域名的 Web 路由，避免在同一条坏路由上重复等待。
         response = await callApi('song_url_v1', {
           cookie: this.cookie,
           id: songId,
@@ -2426,6 +2440,7 @@ class NeteaseService {
       if (!fallbackSource && data) {
         fallbackSource = normalizeSongSource(data, level)
       }
+          ua: PLAYBACK_SOURCE_USER_AGENT,
     }
 
     return fallbackSource || normalizeSongSource(null, levels[levels.length - 1] || 'standard')

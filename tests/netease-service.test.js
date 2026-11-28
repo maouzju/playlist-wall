@@ -126,6 +126,44 @@ test('getSongUrl falls back through the configured quality ladder until a playab
   }
 })
 
+test('getSongUrl sends a desktop user agent and falls back to the web route when risk control rejects the primary route', async () => {
+  const original = api.song_url_v1
+  const calls = []
+
+  api.song_url_v1 = (params) => {
+    calls.push({ ...params })
+    if (params.crypto !== 'weapi') {
+      return Promise.reject({
+        status: 400,
+        body: { code: -460, message: '检测到您的网络环境存在风险，请稍后再试' },
+      })
+    }
+
+    return Promise.resolve({
+      body: {
+        data: [
+          {
+            url: 'https://example.com/mock-risk-fallback.mp3',
+            time: 180000,
+          },
+        ],
+      },
+    })
+  }
+
+  try {
+    const service = new NeteaseService('mock-cookie')
+    const result = await service.getSongUrl(123456)
+
+    assert.equal(calls.length, 2)
+    assert.match(calls[0].ua, /NeteaseMusicDesktop/)
+    assert.equal(calls[1].crypto, 'weapi')
+    assert.equal(result.url, 'https://example.com/mock-risk-fallback.mp3')
+  } finally {
+    api.song_url_v1 = original
+  }
+})
+
 test('getSongUrl switches to the alternate playback route after a primary timeout', async () => {
   const original = api.song_url_v1
   const calls = []
