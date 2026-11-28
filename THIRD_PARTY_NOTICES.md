@@ -13,16 +13,18 @@ Direct development dependencies:
 - `electron-builder@26.8.1` (MIT)
 - `playwright@1.59.1` (Apache-2.0)
 - `sharp@0.34.5` (Apache-2.0)
+- `three@0.159.0` (MIT)
 
 Project-specific notes:
 - `NeteaseCloudMusicApi` is the community-maintained unofficial API integration this project relies on for service access.
 - `sharp` is only used by `scripts/generate-icon.js` for local icon asset generation in this repository.
+- `three` is listed as a development dependency, but its browser build is copied into `src/renderer/vendor/three.min.js` by `scripts/vendor-three.js` and ships with the app (used by the playlist galaxy view). Its MIT license text ships alongside as `src/renderer/vendor/three.LICENSE.txt`.
 
 ## License Summary
 
 | License | Package count |
 | --- | ---: |
-| MIT | 321 |
+| MIT | 322 |
 | ISC | 56 |
 | BlueOak-1.0.0 | 11 |
 | BSD-2-Clause | 11 |
@@ -445,6 +447,7 @@ Project-specific notes:
 | tar | 7.5.13 | BlueOak-1.0.0 | transitive | package.json | [`node_modules/tar/LICENSE.md`](./node_modules/tar/LICENSE.md) |
 | temp | 0.9.4 | MIT | transitive | package.json | [`node_modules/temp/LICENSE`](./node_modules/temp/LICENSE) |
 | temp-file | 3.4.0 | MIT | transitive | package.json |  |
+| three | 0.159.0 | MIT | direct-dev | package.json | [`node_modules/three/LICENSE`](./node_modules/three/LICENSE) |
 | tiny-async-pool | 1.3.0 | MIT | transitive | package.json |  |
 | tinyglobby | 0.2.15 | MIT | transitive | package.json | [`node_modules/tinyglobby/LICENSE`](./node_modules/tinyglobby/LICENSE) |
 | tmp | 0.2.5 | MIT | transitive | package.json | [`node_modules/tmp/LICENSE`](./node_modules/tmp/LICENSE) |

@@ -2733,6 +2733,9 @@ function cacheRefs() {
   refs.galaxyBtn = document.getElementById('galaxy-btn')
   refs.galaxyView = document.getElementById('galaxy-view')
   refs.galaxyCanvas = document.getElementById('galaxy-canvas')
+  refs.galaxyOverlay = document.getElementById('galaxy-overlay')
+  refs.galaxyEmptyTitle = document.getElementById('galaxy-empty-title')
+  refs.galaxyEmptyCopy = document.getElementById('galaxy-empty-copy')
   refs.galaxyTooltip = document.getElementById('galaxy-tooltip')
   refs.galaxyEmpty = document.getElementById('galaxy-empty')
   refs.galaxyHint = document.getElementById('galaxy-hint')
@@ -10382,6 +10385,8 @@ async function searchArtistCommunityPlaylistsFromContextMenu(searchQuery = '', a
     return
   }
 
+  // 搜索框里刚打的字还有一次排队中的普通搜索，不取消的话它会晚一步触发，把按歌手筛好的结果盖掉
+  window.clearTimeout(renderRuntime.searchTimer)
   setSearchState(normalizedQuery)
 
   if (state.activeTab !== 'explore') {
@@ -16645,11 +16650,13 @@ function bindAiEvents() {
 }
 
 // ---------- 歌单星图 ----------
-// 歌单 = 星球（越像挨得越近），歌 = 星球上的地点，飞船 = 现在播到哪了。
-// 算法在 galaxy-layout.js，画布在 galaxy-view.js，这里只做接线。
+// 歌单 = 星球（越像挨得越近，风格决定星球长什么样），歌 = 星球上的地点，飞船 = 现在播到哪了。
+// 相似度、排版、认风格在 galaxy-layout.js，星球的画法在 galaxy-shaders.js，3D 画面在 galaxy-view.js，这里只做接线。
 
 const galaxyRuntime = {
   view: null,
+  enginePromise: null,
+  unsupported: false,
   signature: '',
   playbackKey: '',
   refreshTimer: 0,
@@ -16669,7 +16676,7 @@ function loadGalaxyLayout() {
       signature: String(stored.signature || ''),
       positions: new Map(Object.entries(stored.positions).map(([id, point]) => [
         Number(id),
-        { x: Number(point?.[0]) || 0, y: Number(point?.[1]) || 0 },
+        { x: Number(point?.[0]), y: Number(point?.[1]), z: Number(point?.[2]) },
       ])),
     }
   } catch {
@@ -16681,22 +16688,48 @@ function saveGalaxyLayout(signature, positions) {
   try {
     const serialized = {}
     for (const [id, point] of positions) {
-      serialized[id] = [Math.round(point.x * 10) / 10, Math.round(point.y * 10) / 10]
+      serialized[id] = [point.x, point.y, point.z].map((value) => Math.round(value * 10) / 10)
     }
     window.localStorage.setItem(GALAXY_STORAGE_KEY, JSON.stringify({ signature, positions: serialized }))
   } catch {}
 }
 
+// three.js 有六百多 KB，第一次打开星图时才加载，不拖慢歌单墙启动
+function loadGalaxyEngine() {
+  if (window.THREE) {
+    return Promise.resolve(true)
+  }
+  if (!galaxyRuntime.enginePromise) {
+    galaxyRuntime.enginePromise = new Promise((resolve) => {
+      const script = document.createElement('script')
+      script.src = 'vendor/three.min.js'
+      script.onload = () => resolve(Boolean(window.THREE))
+      script.onerror = () => resolve(false)
+      document.head.appendChild(script)
+    })
+  }
+  return galaxyRuntime.enginePromise
+}
+
 function ensureGalaxyView() {
-  if (!galaxyRuntime.view) {
+  if (galaxyRuntime.view || galaxyRuntime.unsupported || !window.THREE) {
+    return galaxyRuntime.view
+  }
+
+  try {
     galaxyRuntime.view = window.GalaxyView.create({
       canvas: refs.galaxyCanvas,
+      overlay: refs.galaxyOverlay,
       tooltip: refs.galaxyTooltip,
       renderTooltip: renderGalaxyTooltip,
       getTracks: getGalaxySurfaceTracks,
       onPlayTrack: (playlistId, trackId) => void playFromPlaylist(playlistId, trackId),
       onEnterChange: renderGalaxyPlanetBar,
     })
+  } catch (error) {
+    // 显卡或驱动不支持 WebGL 时画不了 3D
+    console.warn('[galaxy] 3D view unavailable', error)
+    galaxyRuntime.unsupported = true
   }
   return galaxyRuntime.view
 }
@@ -16708,6 +16741,12 @@ function getGalaxySurfaceTracks(playlistId) {
     name: track.name,
     artist: (track.artists || []).join(' / '),
   }))
+}
+
+function renderGalaxyStyleLabel(style) {
+  const color = window.GalaxyShaders.STYLE_COLORS[style?.id] || window.GalaxyShaders.STYLE_COLORS.unknown
+  const text = style?.label ? `${style.label} · ${style.planet}` : '认不出风格 · 荒月'
+  return `<span class="galaxy-style-dot" style="background:${color}"></span>${escapeHtml(text)}`
 }
 
 function renderGalaxyTooltip(node) {
@@ -16726,9 +16765,14 @@ function renderGalaxyTooltip(node) {
       reasons.length ? `<div class="galaxy-tip__why">${escapeHtml(reasons.join(' · '))}</div>` : ''
     }</div>`
   })
+  const cover = node.coverUrl
+    ? `<img class="galaxy-tip__cover" src="${escapeHtml(node.coverUrl)}" alt="">`
+    : ''
   return [
+    `<div class="galaxy-tip__head">${cover}<div>`,
     `<div class="galaxy-tip__name">${escapeHtml(node.name)}</div>`,
-    `<div class="galaxy-tip__meta">${formatNumber(node.trackCount)} 首</div>`,
+    `<div class="galaxy-tip__meta">${formatNumber(node.trackCount)} 首 · ${renderGalaxyStyleLabel(node.style)}</div>`,
+    '</div></div>',
     `<div class="galaxy-tip__kicker">${rows.length ? '最像' : '附近没有相像的歌单'}</div>`,
     ...rows,
   ].join('')
@@ -16737,13 +16781,13 @@ function renderGalaxyTooltip(node) {
 function renderGalaxyPlanetBar(node) {
   refs.galaxyPlanetBar.classList.toggle('hidden', !node)
   refs.galaxyHint.textContent = node
-    ? '点一个地点，从那首歌开始播 · Esc 回星图'
-    : '点星球进去 · 滚轮缩放 · 拖动平移'
+    ? '点一个地点，从那首歌开始播 · 拖动转动星球 · Esc 回星图'
+    : '点星球飞过去 · 拖动旋转 · 滚轮缩放 · 右键拖动平移'
   if (!node) {
     return
   }
   refs.galaxyPlanetName.textContent = node.name
-  refs.galaxyPlanetMeta.textContent = `${formatNumber(node.trackCount)} 首`
+  refs.galaxyPlanetMeta.innerHTML = `${formatNumber(node.trackCount)} 首 · ${renderGalaxyStyleLabel(node.style)}`
 }
 
 function refreshGalaxyView({ animate = true } = {}) {
@@ -16752,10 +16796,19 @@ function refreshGalaxyView({ animate = true } = {}) {
   }
 
   const view = ensureGalaxyView()
+  if (!view && !galaxyRuntime.unsupported) {
+    // 引擎还在加载，加载完会再来一次
+    return
+  }
   const playlists = getGalaxyPlaylists()
-  const hasGalaxy = playlists.length >= 2
+  const hasGalaxy = Boolean(view) && playlists.length >= 2
   refs.galaxyEmpty.classList.toggle('hidden', hasGalaxy)
   refs.galaxyHint.classList.toggle('hidden', !hasGalaxy)
+  refs.galaxyEmptyTitle.textContent = view ? '歌单不到两张，排不出星图' : '这台电脑画不了 3D 星图'
+  refs.galaxyEmptyCopy.textContent = view ? '多建或者多收藏几张歌单再来。' : '显卡或驱动不支持 WebGL。'
+  if (!view) {
+    return
+  }
 
   const signature = window.GalaxyLayout.buildSignature(playlists)
   if (signature !== galaxyRuntime.signature) {
@@ -16873,8 +16926,20 @@ function openGalaxyView() {
   refs.galaxyBtn.classList.add('is-active')
   refs.galaxyBtn.setAttribute('aria-pressed', 'true')
   renderGalaxyPlanetBar(null)
-  ensureGalaxyView().resize()
-  refreshGalaxyView()
+  void loadGalaxyEngine().then((loaded) => {
+    if (!loaded) {
+      galaxyRuntime.unsupported = true
+    }
+    if (!state.galaxy.open) {
+      return
+    }
+    const view = ensureGalaxyView()
+    if (view) {
+      view.resize()
+      view.setActive(true)
+    }
+    refreshGalaxyView()
+  })
 }
 
 function closeGalaxyView() {
@@ -16891,7 +16956,8 @@ function closeGalaxyView() {
   refs.galaxyBtn.classList.remove('is-active')
   refs.galaxyBtn.setAttribute('aria-pressed', 'false')
   refs.galaxyTooltip.classList.add('hidden')
-  // 下次打开从全景看起
+  // 关了就不再画；下次打开从全景看起
+  galaxyRuntime.view?.setActive(false)
   galaxyRuntime.view?.fit({ animate: false })
 }
 

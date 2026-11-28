@@ -3,19 +3,19 @@ const assert = require('node:assert/strict')
 
 const { buildGalaxy, buildSignature, surfacePoint, surfaceSpacing } = require('../src/renderer/galaxy-layout.js')
 
-function makePlaylist(id, name, artistNames, { trackCount = 24, sharedTrackIds = [] } = {}) {
+function makePlaylist(id, name, artistNames, { trackCount = 24, sharedTrackIds = [], trackName = '', album = '', description = '' } = {}) {
   const tracks = Array.from({ length: trackCount }, (_, index) => {
     const artist = artistNames[index % artistNames.length]
     return {
       id: sharedTrackIds[index] || id * 1000 + index + 1,
-      name: `${name} ${index + 1}`,
+      name: trackName ? `${trackName} ${index + 1}` : `${name} ${index + 1}`,
       artists: [artist],
       artistEntries: [{ id: 0, name: artist }],
-      album: `${artist} 精选`,
+      album: album || `${artist} 精选`,
       albumId: 0,
     }
   })
-  return { id, name, trackCount, tracks }
+  return { id, name, description, trackCount, tracks }
 }
 
 function makeLibrary() {
@@ -35,11 +35,13 @@ function makeLibrary() {
   ]
 }
 
-function distance(galaxy, leftId, rightId) {
-  const left = galaxy.nodes.find((node) => node.id === leftId)
-  const right = galaxy.nodes.find((node) => node.id === rightId)
-  return Math.hypot(left.x - right.x, left.y - right.y)
-}
+const between = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z)
+const nodeOf = (galaxy, id) => galaxy.nodes.find((node) => node.id === id)
+const distance = (galaxy, leftId, rightId) => between(nodeOf(galaxy, leftId), nodeOf(galaxy, rightId))
+const spanOf = (galaxy) => Math.max(...['x', 'y', 'z'].map((axis) => (
+  Math.max(...galaxy.nodes.map((node) => node[axis])) - Math.min(...galaxy.nodes.map((node) => node[axis]))
+)))
+const styleOf = (playlists, id) => nodeOf(buildGalaxy(playlists), id).style
 
 test('buildGalaxy 把歌手重合的歌单排得更近', () => {
   const galaxy = buildGalaxy(makeLibrary())
@@ -51,17 +53,23 @@ test('buildGalaxy 把歌手重合的歌单排得更近', () => {
   assert.ok(distance(galaxy, 7, 8) < distance(galaxy, 7, 2))
 })
 
+test('buildGalaxy 排出来的是一片立体的星空', () => {
+  const galaxy = buildGalaxy(makeLibrary())
+  const depth = Math.max(...galaxy.nodes.map((node) => node.z)) - Math.min(...galaxy.nodes.map((node) => node.z))
+
+  assert.ok(galaxy.nodes.every((node) => [node.x, node.y, node.z].every(Number.isFinite)))
+  assert.ok(depth > 40, `纵深只有 ${depth.toFixed(1)}`)
+})
+
 test('buildGalaxy 给出最像的歌单和共同歌手', () => {
   const galaxy = buildGalaxy(makeLibrary())
-  const jazz = galaxy.nodes.find((node) => node.id === 1)
+  const jazz = nodeOf(galaxy, 1)
 
   assert.deepEqual(jazz.neighbors.map((neighbor) => neighbor.id).sort(), [2, 3])
   assert.ok(jazz.neighbors[0].sharedArtists.length > 0)
   assert.ok(jazz.neighbors[0].sharedArtistCount >= 4)
   assert.ok(galaxy.links.some((link) => [link.a, link.b].sort().join() === '1,2' || [link.a, link.b].sort().join() === '1,3'))
-
-  const empty = galaxy.nodes.find((node) => node.id === 9)
-  assert.deepEqual(empty.neighbors, [])
+  assert.deepEqual(nodeOf(galaxy, 9).neighbors, [])
 })
 
 test('buildGalaxy 认得同一首歌', () => {
@@ -71,7 +79,7 @@ test('buildGalaxy 认得同一首歌', () => {
     makePlaylist(2, 'beta', ['A1', 'A2'], { trackCount: 6, sharedTrackIds }),
     makePlaylist(3, 'gamma', ['C1', 'C2'], { trackCount: 6 }),
   ])
-  const alpha = galaxy.nodes.find((node) => node.id === 1)
+  const alpha = nodeOf(galaxy, 1)
 
   assert.equal(alpha.neighbors[0].id, 2)
   assert.equal(alpha.neighbors[0].sharedTrackCount, 6)
@@ -82,42 +90,53 @@ test('buildGalaxy 星球互不重叠，同样的输入得到同样的图', () =>
   const second = buildGalaxy(makeLibrary())
 
   assert.deepEqual(
-    first.nodes.map((node) => [node.id, node.x, node.y]),
-    second.nodes.map((node) => [node.id, node.x, node.y])
+    first.nodes.map((node) => [node.id, node.x, node.y, node.z]),
+    second.nodes.map((node) => [node.id, node.x, node.y, node.z])
   )
 
   for (let i = 0; i < first.nodes.length; i += 1) {
     for (let j = i + 1; j < first.nodes.length; j += 1) {
       const a = first.nodes[i]
       const b = first.nodes[j]
-      assert.ok(Math.hypot(a.x - b.x, a.y - b.y) >= a.r + b.r, `${a.name} 和 ${b.name} 叠在一起了`)
+      assert.ok(between(a, b) >= a.r + b.r, `${a.name} 和 ${b.name} 叠在一起了`)
     }
   }
 })
 
-test('buildGalaxy 接着上次的位置排，加一张歌单不会让整张图换样', () => {
+test('buildGalaxy 接着上次的位置排，加一张歌单不会让整片星空换样', () => {
   const library = makeLibrary()
   const first = buildGalaxy(library)
-  const previousPositions = new Map(first.nodes.map((node) => [node.id, { x: node.x, y: node.y }]))
-  const span = Math.max(first.bounds.maxX - first.bounds.minX, first.bounds.maxY - first.bounds.minY)
+  const previousPositions = new Map(first.nodes.map((node) => [node.id, { x: node.x, y: node.y, z: node.z }]))
+  const span = spanOf(first)
 
   const again = buildGalaxy(library, { previousPositions })
   for (const node of again.nodes) {
-    const before = previousPositions.get(node.id)
-    assert.ok(Math.hypot(node.x - before.x, node.y - before.y) < span * 0.05, `${node.name} 无缘无故挪了位置`)
+    assert.ok(between(node, previousPositions.get(node.id)) < span * 0.06, `${node.name} 无缘无故挪了位置`)
+  }
+
+  const settled = buildGalaxy(library, { previousPositions, settled: true })
+  for (const node of settled.nodes) {
+    assert.ok(between(node, previousPositions.get(node.id)) < 1e-6, `${node.name} 歌单没变却挪了位置`)
   }
 
   const grown = buildGalaxy(
     [...library, makePlaylist(10, 'jazz extra', ['Miles', 'Evans', 'Baker', 'Mingus'])],
     { previousPositions }
   )
-  let moved = 0
   for (const node of grown.nodes) {
     const before = previousPositions.get(node.id)
-    if (before && Math.hypot(node.x - before.x, node.y - before.y) > span * 0.25) moved += 1
+    if (before) assert.ok(between(node, before) < span * 0.25, `${node.name} 被新歌单挤走了`)
   }
-  assert.equal(moved, 0)
   assert.ok(distance(grown, 10, 1) < distance(grown, 10, 4))
+})
+
+test('buildGalaxy 旧版只存了平面坐标时重新排一遍', () => {
+  const library = makeLibrary()
+  const flat = new Map(library.map((playlist, index) => [playlist.id, { x: index * 10, y: 0 }]))
+  const galaxy = buildGalaxy(library, { previousPositions: flat, settled: true })
+  const depth = Math.max(...galaxy.nodes.map((node) => node.z)) - Math.min(...galaxy.nodes.map((node) => node.z))
+
+  assert.ok(depth > 40)
 })
 
 test('buildGalaxy 处理空输入和单张歌单', () => {
@@ -125,6 +144,70 @@ test('buildGalaxy 处理空输入和单张歌单', () => {
   const single = buildGalaxy([makePlaylist(1, 'solo', ['A'])])
   assert.equal(single.nodes.length, 1)
   assert.ok(Number.isFinite(single.nodes[0].x))
+})
+
+test('buildGalaxy 从歌单名认风格', () => {
+  const names = {
+    classical: ['Classical', '巴赫作品目录', '【钢琴】新古典先驱'],
+    jazz: ['jazz hip-hop', 'bossanova', '爵士标准曲'],
+    rock: ['math rock', 'postrock', '太空后摇', '摇滚女声'],
+    electronic: ['Synth', '赛博朋克', 'breakcore'],
+    folk: ['folk', '民谣小调'],
+    ambient: ['dreamy chill', '助眠辑', 'nostalgia'],
+    anime: ['j-music', 'touhou', '初音未来排行榜', 'city pop'],
+    hiphop: ['hip-hop 精选', '说唱'],
+    ost: ['combat bgm', '游戏原声'],
+    pop: ['kpop', '华语流行'],
+  }
+  let id = 1
+  const expected = new Map()
+  const playlists = []
+  for (const [style, list] of Object.entries(names)) {
+    for (const name of list) {
+      expected.set(id, style)
+      playlists.push(makePlaylist(id, name, [`artist ${id} a`, `artist ${id} b`], { trackCount: 8, trackName: 'track' }))
+      id += 1
+    }
+  }
+
+  const galaxy = buildGalaxy(playlists)
+  for (const node of galaxy.nodes) {
+    assert.equal(node.style.id, expected.get(node.id), `「${node.name}」认成了 ${node.style.id}`)
+    assert.equal(node.style.guessed, false)
+    assert.ok(node.style.planet)
+  }
+})
+
+test('buildGalaxy 歌单名看不出来时看歌名、专辑名和语种', () => {
+  assert.equal(styleOf([
+    makePlaylist(1, '1', ['Gould', 'Richter'], { trackName: 'Sonata No. 3 in C major, BWV' }),
+    makePlaylist(2, '2', ['X', 'Y']),
+  ], 1).id, 'classical')
+
+  assert.equal(styleOf([
+    makePlaylist(1, '一', ['A', 'B'], { trackName: 'theme', album: 'Some Game Original Soundtrack' }),
+    makePlaylist(2, '二', ['X', 'Y']),
+  ], 1).id, 'ost')
+
+  assert.equal(styleOf([
+    makePlaylist(1, '一', ['ずっと真夜中でいいのに。', 'ヨルシカ'], { trackName: 'うた' }),
+    makePlaylist(2, '二', ['X', 'Y']),
+  ], 1).id, 'anime')
+})
+
+test('buildGalaxy 自己认不出风格的歌单跟最像的邻居走', () => {
+  const jazz = ['Miles', 'Evans', 'Baker', 'Hancock', 'Getz']
+  const galaxy = buildGalaxy([
+    makePlaylist(1, 'jazz', jazz),
+    makePlaylist(2, 'jazz night', jazz),
+    makePlaylist(3, 'untitled', jazz, { trackName: 'take' }),
+    makePlaylist(4, 'whatever', ['Nobody 1', 'Nobody 2'], { trackName: 'take' }),
+  ])
+
+  assert.equal(nodeOf(galaxy, 3).style.id, 'jazz')
+  assert.equal(nodeOf(galaxy, 3).style.guessed, true)
+  assert.equal(nodeOf(galaxy, 4).style.id, 'unknown')
+  assert.equal(nodeOf(galaxy, 4).style.planet, '荒月')
 })
 
 test('buildSignature 只在歌单内容变了的时候变', () => {
@@ -137,16 +220,34 @@ test('buildSignature 只在歌单内容变了的时候变', () => {
   assert.notEqual(buildSignature(changed), signature)
 })
 
-test('surfacePoint 把歌沿螺旋一站挨一站排在星球里', () => {
+test('surfacePoint 把歌沿螺旋一站挨一站排满整颗星球', () => {
   const total = 300
   const spacing = surfaceSpacing(total)
   let previous = surfacePoint(0, total)
+  let minY = previous.y
+  let maxY = previous.y
   for (let index = 1; index < total; index += 1) {
     const point = surfacePoint(index, total)
-    assert.ok(Math.hypot(point.x, point.y) < 1)
-    const step = Math.hypot(point.x - previous.x, point.y - previous.y)
-    assert.ok(step > spacing * 0.6 && step < spacing * 1.4, `第 ${index} 站离上一站 ${step.toFixed(3)}`)
+    assert.ok(Math.abs(Math.hypot(point.x, point.y, point.z) - 1) < 1e-9, '地点不在球面上')
+    const step = between(point, previous)
+    // 两极附近螺旋收得紧，放宽一点
+    const polar = index < 6 || index > total - 6
+    assert.ok(step > spacing * (polar ? 0.3 : 0.7) && step < spacing * 1.5, `第 ${index} 站离上一站 ${(step / spacing).toFixed(2)} 个间隔`)
+    minY = Math.min(minY, point.y)
+    maxY = Math.max(maxY, point.y)
     previous = point
   }
-  assert.deepEqual(surfacePoint(0, 1), { x: 0, y: 0 })
+  assert.ok(maxY > 0.98 && minY < -0.98)
+
+  // 任意两个地点都不挤在一起
+  for (let i = 0; i < total; i += 1) {
+    for (let j = i + 2; j < total; j += 1) {
+      assert.ok(between(surfacePoint(i, total), surfacePoint(j, total)) > spacing * 0.5, `第 ${i} 站和第 ${j} 站挤在一起`)
+    }
+  }
+  // 起点在北纬 35° 左右，不在极点上
+  const start = surfacePoint(0, 1)
+  assert.ok(Math.abs(Math.hypot(start.x, start.y, start.z) - 1) < 1e-9)
+  assert.ok(start.y > 0.45 && start.y < 0.7, `起点的高度是 ${start.y.toFixed(2)}`)
+  assert.ok(between(start, surfacePoint(0, total)) < spacing * 1.2)
 })

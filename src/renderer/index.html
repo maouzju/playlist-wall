@@ -190,6 +190,7 @@
       </section>
       <section id="galaxy-view" aria-label="歌单星图" aria-hidden="true">
         <canvas id="galaxy-canvas"></canvas>
+        <canvas id="galaxy-overlay"></canvas>
         <div id="galaxy-planet-bar" class="galaxy-planet-bar hidden">
           <button class="galaxy-bar-btn" id="galaxy-back-btn" type="button">回星图</button>
           <div class="galaxy-planet-title">
@@ -200,8 +201,8 @@
         </div>
         <div id="galaxy-tooltip" class="galaxy-tooltip hidden"></div>
         <div id="galaxy-empty" class="galaxy-empty hidden">
-          <div class="empty-title">歌单不到两张，排不出星图</div>
-          <div class="empty-copy">多建或者多收藏几张歌单再来。</div>
+          <div class="empty-title" id="galaxy-empty-title">歌单不到两张，排不出星图</div>
+          <div class="empty-copy" id="galaxy-empty-copy">多建或者多收藏几张歌单再来。</div>
         </div>
         <div id="galaxy-hint" class="galaxy-hint"></div>
       </section>
@@ -780,6 +781,7 @@
   <div id="toast-wrap"></div>
   <audio id="audio" preload="none"></audio>
   <script src="galaxy-layout.js"></script>
+  <script src="galaxy-shaders.js"></script>
   <script src="galaxy-view.js"></script>
   <script src="app.js"></script>
 </body>

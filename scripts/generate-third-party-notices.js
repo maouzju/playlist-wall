@@ -274,6 +274,7 @@ function buildMarkdown(packages) {
     'Project-specific notes:',
     '- `NeteaseCloudMusicApi` is the community-maintained unofficial API integration this project relies on for service access.',
     '- `sharp` is only used by `scripts/generate-icon.js` for local icon asset generation in this repository.',
+    '- `three` is listed as a development dependency, but its browser build is copied into `src/renderer/vendor/three.min.js` by `scripts/vendor-three.js` and ships with the app (used by the playlist galaxy view). Its MIT license text ships alongside as `src/renderer/vendor/three.LICENSE.txt`.',
     '',
     '## License Summary',
     '',

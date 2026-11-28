@@ -1,10 +1,12 @@
-// 歌单星图：把歌单按相似度排进一张二维地图。
+// 歌单星图：把歌单按相似度排进一片三维星空，并判断每张歌单的风格。
 // 纯计算模块，不碰 DOM；浏览器里挂到 window.GalaxyLayout，Node 测试里可以直接 require。
 //
-// 思路分三步：
+// 思路分四步：
 // 1. 给每张歌单做“指纹”：歌手、专辑、歌曲、歌单名里的词、语种占比。
 // 2. 两两比对指纹得到 0~1 的相似度（越冷门的共同点越值钱，人人都有的歌手不算数）。
 // 3. 力导向排版：相似的互相拉近，所有星球互相推开，迭代到稳定。
+// 4. 认风格：先看歌单名和简介里的词，再看歌名专辑名的特征，还认不出来就跟最像的邻居走。
+//    风格决定这颗星球长什么样（摇滚是熔岩星球，古典是带环的冰星球……）。
 ;(function (root, factory) {
   const api = factory()
   if (typeof module === 'object' && module.exports) {
@@ -22,7 +24,9 @@
   const LINK_MIN_SCORE = 0.14
   const TOOLTIP_NEIGHBOR_COUNT = 3
   const TOOLTIP_MIN_SCORE = 0.08
-  const LAYOUT_ASPECT = 1.6
+  // 三个方向摊开的比例：横向最宽（屏幕是横的），高度和纵深一样。
+  // 纵深不能比高度收得更紧，否则歌单少的时候会被压成一张平面，转起来就不像 3D 了
+  const AXIS_SPREAD = [1.6, 1, 1]
   const FULL_ITERATIONS = 420
   const WARM_ITERATIONS = 160
   const WARM_START_COVERAGE = 0.6
@@ -35,6 +39,68 @@
     'the', 'and', 'for', 'playlist', 'music', 'song', 'songs', 'bgm', 'ost', 'original', 'soundtrack',
   ])
   const LANGS = ['zh', 'ja', 'ko', 'en', 'ru']
+
+  // 风格 → 星球。words 里的英文按整词匹配，中文按包含匹配。
+  const STYLES = [
+    {
+      id: 'classical', label: '古典', planet: '冰环星球',
+      words: ['classical', 'classic', 'baroque', 'bach', 'mozart', 'beethoven', 'chopin', 'debussy', 'satie', 'piano',
+        'symphony', 'orchestra', 'impressionism', 'neoclassical', 'chamber',
+        '古典', '巴赫', '莫扎特', '贝多芬', '肖邦', '德彪西', '萨蒂', '钢琴', '交响', '室内乐', '巴洛克', '管风琴', '协奏', '奏鸣', '印象派'],
+    },
+    {
+      id: 'jazz', label: '爵士', planet: '气态星球',
+      words: ['jazz', 'bossa', 'bossanova', 'swing', 'blues', 'soul', 'funk', 'bebop', '爵士', '蓝调', '布鲁斯', '放克', '灵魂乐'],
+    },
+    {
+      id: 'rock', label: '摇滚', planet: '熔岩星球',
+      words: ['rock', 'postrock', 'metal', 'punk', 'grunge', 'emo', 'hardcore', 'shoegaze', 'indie',
+        '摇滚', '金属', '朋克', '后摇', '数摇', '乐队'],
+    },
+    {
+      id: 'electronic', label: '电子', planet: '霓虹星球',
+      words: ['electro', 'electronic', 'electronica', 'edm', 'synth', 'synthwave', 'house', 'techno', 'trance', 'dubstep',
+        'dnb', 'breakcore', 'idm', 'vaporwave', 'chiptune', 'cyber', 'cyberpunk', 'digital', 'minimal', 'remix', 'aero',
+        '电子', '电音', '赛博', '蒸汽波', '合成器', '舞曲'],
+    },
+    {
+      id: 'folk', label: '民谣', planet: '森林星球',
+      words: ['folk', 'acoustic', 'country', 'bluegrass', '民谣', '乡村', '木吉他', '弹唱'],
+    },
+    {
+      id: 'ambient', label: '氛围', planet: '云海星球',
+      words: ['ambient', 'chill', 'chillout', 'lofi', 'sleep', 'relax', 'calm', 'meditation', 'dreamy', 'liminal', 'peace',
+        'nostalgia', 'doomer',
+        '氛围', '助眠', '睡眠', '安眠', '睡前', '冥想', '脑波', '白噪', '自然音', '治愈', '放松', '轻音乐', '纯音乐',
+        '空灵', '缥缈', '学习', '专注', '起床'],
+    },
+    {
+      id: 'anime', label: '日系', planet: '糖果星球',
+      words: ['anime', 'acg', 'vocaloid', 'touhou', 'jpop', 'jmusic', 'japan', 'japanese', 'kawaii', 'shibuya', 'citypop',
+        '二次元', '动漫', '动画', '番剧', '初音', '东方', '原曲', '术力口', '日系', '日语', '中二'],
+    },
+    {
+      id: 'hiphop', label: '说唱', planet: '沙漠星球',
+      words: ['hiphop', 'rap', 'trap', 'rnb', '说唱', '嘻哈', '饶舌'],
+    },
+    {
+      id: 'ost', label: '原声', planet: '水晶星球',
+      words: ['ost', 'soundtrack', 'bgm', 'score', 'game', 'games', 'combat', 'dungeon',
+        '原声', '配乐', '游戏', '电影', '影视', '电动'],
+    },
+    {
+      id: 'pop', label: '流行', planet: '海陆星球',
+      words: ['pop', 'kpop', 'mandopop', 'cpop', 'hits', '流行', '华语', '热歌', '粤语', '国语', '喜欢的音乐'],
+    },
+  ]
+  const UNKNOWN_STYLE = { id: 'unknown', label: '', planet: '荒月' }
+  const STYLE_BY_ID = new Map(STYLES.map((style) => [style.id, style]))
+
+  const TRACK_HINTS = {
+    classical: /\b(op\.?\s?\d|bwv|k\.\s?\d|sonata|concerto|symphony|prelude|fugue|nocturne|partita|cantata|allegro|adagio|andante)\b|奏鸣曲|协奏曲|交响曲|前奏曲|赋格|圆舞曲/i,
+    ost: /original soundtrack|\bo\.?s\.?t\b|soundtrack|原声|サウンドトラック|サントラ|配乐/i,
+    electronic: /\bremix\b|\bmix\)|\bedit\)|\bvip\)/i,
+  }
 
   const RE_KANA = /[぀-ヿㇰ-ㇿ]/
   const RE_HANGUL = /[가-힯ᄀ-ᇿ]/
@@ -98,11 +164,17 @@
       const albumCounts = new Map()
       const trackIds = new Set()
       const trackArtists = []
+      const hintCounts = { classical: 0, ost: 0, electronic: 0 }
 
       for (const track of playlist.tracks || []) {
         const trackId = Number(track?.id || 0)
         if (!trackId || trackIds.has(trackId)) continue
         trackIds.add(trackId)
+
+        const hintText = `${track?.name || ''} ${track?.album || ''}`
+        for (const key of Object.keys(TRACK_HINTS)) {
+          if (TRACK_HINTS[key].test(hintText)) hintCounts[key] += 1
+        }
 
         const artistKeys = []
         for (const name of getTrackArtistNames(track)) {
@@ -137,12 +209,14 @@
       return {
         id: playlist.id,
         name: String(playlist.name || ''),
+        description: String(playlist.description || ''),
         trackCount: Math.max(Number(playlist.trackCount || 0), trackIds.size),
         loadedTrackCount: trackIds.size,
         artistCounts,
         albumCounts,
         trackIds,
         trackArtists,
+        hintCounts,
         nameTokens: tokenizePlaylistName(playlist.name),
         langShare: null,
       }
@@ -328,6 +402,92 @@
     return shared
   }
 
+  // 第 4 步：认风格
+  function scoreStyleWords(text, weight, scores) {
+    if (!text) return
+    // 英文先把连字符去掉再切词：hip-hop → hiphop，post-rock → postrock，j-pop → jpop；
+    // 相邻两个词也拼起来试一次：math rock → mathrock，city pop → citypop
+    const joined = text.replace(/[-']/g, '')
+    const compact = joined.replace(/[^a-z0-9]+/g, '')
+    const latin = joined.match(/[a-z0-9]+/g) || []
+    const words = new Set(latin)
+    for (let index = 0; index + 1 < latin.length; index += 1) words.add(latin[index] + latin[index + 1])
+
+    for (const style of STYLES) {
+      let best = 0
+      for (const word of style.words) {
+        const isLatin = /^[a-z0-9]+$/.test(word)
+        if (isLatin && !words.has(word)) continue
+        const haystack = isLatin ? compact : text
+        const position = haystack.indexOf(word)
+        if (position < 0) continue
+        // 写在前面的词更说明问题：“jazz hip-hop”先算爵士
+        best = Math.max(best, 1 + 0.2 * (1 - position / Math.max(1, haystack.length)))
+      }
+      if (best > 0) scores.set(style.id, (scores.get(style.id) || 0) + best * weight)
+    }
+  }
+
+  function detectStyles(stats, rankedNeighbors) {
+    const picks = stats.map((stat) => {
+      const scores = new Map()
+      scoreStyleWords(normalizeText(stat.name), 3, scores)
+      scoreStyleWords(normalizeText(stat.description).slice(0, 300), 0.6, scores)
+
+      const loaded = stat.loadedTrackCount
+      if (loaded >= 4) {
+        if (stat.hintCounts.classical / loaded >= 0.2) scores.set('classical', (scores.get('classical') || 0) + 2.4)
+        if (stat.hintCounts.ost / loaded >= 0.3) scores.set('ost', (scores.get('ost') || 0) + 2)
+        if (stat.hintCounts.electronic / loaded >= 0.25) scores.set('electronic', (scores.get('electronic') || 0) + 1.6)
+        if (stat.langShare) {
+          const [zh, ja] = stat.langShare
+          if (ja >= 0.55) scores.set('anime', (scores.get('anime') || 0) + 1.2)
+          if (zh >= 0.6) scores.set('pop', (scores.get('pop') || 0) + 0.9)
+        }
+      }
+
+      let best = ''
+      let bestScore = 0
+      for (const [id, score] of scores) {
+        if (score > bestScore) {
+          best = id
+          bestScore = score
+        }
+      }
+      return { id: best, source: best ? 'own' : '' }
+    })
+
+    // 自己认不出来的，看最像的几个邻居是什么风格，票数够就跟着走（做两轮，能隔一层传过去）
+    for (let round = 0; round < 2; round += 1) {
+      const next = picks.map((pick) => ({ ...pick }))
+      picks.forEach((pick, index) => {
+        if (pick.id) return
+        const votes = new Map()
+        for (const neighbor of rankedNeighbors[index].slice(0, NEIGHBOR_COUNT)) {
+          if (neighbor.score < TOOLTIP_MIN_SCORE) break
+          const other = picks[neighbor.index]
+          if (!other.id) continue
+          votes.set(other.id, (votes.get(other.id) || 0) + neighbor.score * (other.source === 'own' ? 1 : 0.6))
+        }
+        let best = ''
+        let bestVote = 0
+        for (const [id, vote] of votes) {
+          if (vote > bestVote) {
+            best = id
+            bestVote = vote
+          }
+        }
+        if (best && bestVote >= 0.12) next[index] = { id: best, source: 'neighbors' }
+      })
+      next.forEach((pick, index) => { picks[index] = pick })
+    }
+
+    return picks.map((pick) => {
+      const style = STYLE_BY_ID.get(pick.id) || UNKNOWN_STYLE
+      return { id: style.id, label: style.label, planet: style.planet, guessed: pick.source === 'neighbors' }
+    })
+  }
+
   function createSeededRandom(seed) {
     let value = seed >>> 0
     return () => {
@@ -339,7 +499,7 @@
     }
   }
 
-  // 冷启动的初始位置：经典 MDS（把“1 - 相似度”当距离，取最大的两个主轴）。
+  // 冷启动的初始位置：经典 MDS（把“1 - 相似度”当距离，取最大的三个主轴）。
   // 这样大格局每次都一样，不靠随机数碰运气。
   function computeInitialPositions(similarity, count) {
     const centered = new Float64Array(count * count)
@@ -362,9 +522,8 @@
 
     const random = createSeededRandom(20261128)
     const axes = []
-    for (let axis = 0; axis < 2; axis += 1) {
+    for (let axis = 0; axis < 3; axis += 1) {
       let vector = Float64Array.from({ length: count }, () => random() - 0.5)
-      let eigenvalue = 0
       for (let iteration = 0; iteration < 80; iteration += 1) {
         const next = new Float64Array(count)
         for (let i = 0; i < count; i += 1) {
@@ -375,48 +534,51 @@
         }
         for (const previous of axes) {
           let dot = 0
-          for (let i = 0; i < count; i += 1) dot += next[i] * previous.vector[i]
-          for (let i = 0; i < count; i += 1) next[i] -= dot * previous.vector[i]
+          for (let i = 0; i < count; i += 1) dot += next[i] * previous[i]
+          for (let i = 0; i < count; i += 1) next[i] -= dot * previous[i]
         }
         let norm = 0
         for (let i = 0; i < count; i += 1) norm += next[i] * next[i]
         norm = Math.sqrt(norm)
         if (norm < 1e-12) break
-        eigenvalue = norm
         for (let i = 0; i < count; i += 1) next[i] /= norm
         vector = next
       }
-      axes.push({ vector, eigenvalue })
+      axes.push(vector)
     }
-
-    return { xs: axes[0].vector, ys: axes[1].vector }
+    return axes
   }
 
   // 第 3 步：力导向。相似的拉近，所有星球互相推开，再轻轻往中心收。
-  function runForceLayout({ xs, ys, radii, edges, iterations, startTemperature }) {
-    const count = xs.length
+  // points[axis][index]，三个轴一起算。
+  function runForceLayout({ points, radii, edges, iterations, startTemperature }) {
+    const count = radii.length
     if (count < 2) return
     const averageRadius = radii.reduce((sum, radius) => sum + radius, 0) / count
     const ideal = averageRadius * 2.4 + 26
     const maxStep = ideal * 0.9
+    const [xs, ys, zs] = points
     const dx = new Float64Array(count)
     const dy = new Float64Array(count)
+    const dz = new Float64Array(count)
 
     for (let iteration = 0; iteration < iterations; iteration += 1) {
-      const progress = iteration / iterations
-      const temperature = startTemperature * (1 - progress) + 0.01
+      const temperature = startTemperature * (1 - iteration / iterations) + 0.01
       dx.fill(0)
       dy.fill(0)
+      dz.fill(0)
 
       for (let i = 0; i < count; i += 1) {
         for (let j = i + 1; j < count; j += 1) {
           let vx = xs[i] - xs[j]
           let vy = ys[i] - ys[j]
-          let distance = Math.sqrt(vx * vx + vy * vy)
+          let vz = zs[i] - zs[j]
+          let distance = Math.sqrt(vx * vx + vy * vy + vz * vz)
           if (distance < 0.01) {
             const angle = ((i * 31 + j * 17) % 360) * (Math.PI / 180)
             vx = Math.cos(angle) * 0.01
             vy = Math.sin(angle) * 0.01
+            vz = 0
             distance = 0.01
           }
           const mass = (radii[i] + radii[j]) / (2 * averageRadius)
@@ -425,44 +587,48 @@
           if (distance < minDistance) {
             force += (minDistance - distance) * 6
           }
-          const fx = (vx / distance) * force
-          const fy = (vy / distance) * force
-          dx[i] += fx
-          dy[i] += fy
-          dx[j] -= fx
-          dy[j] -= fy
+          const scale = force / distance
+          dx[i] += vx * scale
+          dy[i] += vy * scale
+          dz[i] += vz * scale
+          dx[j] -= vx * scale
+          dy[j] -= vy * scale
+          dz[j] -= vz * scale
         }
       }
 
       for (const edge of edges) {
         const vx = xs[edge.a] - xs[edge.b]
         const vy = ys[edge.a] - ys[edge.b]
-        const distance = Math.sqrt(vx * vx + vy * vy) || 0.01
+        const vz = zs[edge.a] - zs[edge.b]
+        const distance = Math.sqrt(vx * vx + vy * vy + vz * vz) || 0.01
         const rest = radii[edge.a] + radii[edge.b] + 10
         if (distance <= rest) continue
-        const force = (edge.pull * (distance - rest) * (distance - rest)) / ideal
-        const fx = (vx / distance) * force
-        const fy = (vy / distance) * force
-        dx[edge.a] -= fx
-        dy[edge.a] -= fy
-        dx[edge.b] += fx
-        dy[edge.b] += fy
+        const scale = (edge.pull * (distance - rest) * (distance - rest)) / ideal / distance
+        dx[edge.a] -= vx * scale
+        dy[edge.a] -= vy * scale
+        dz[edge.a] -= vz * scale
+        dx[edge.b] += vx * scale
+        dy[edge.b] += vy * scale
+        dz[edge.b] += vz * scale
       }
 
-      // 画面是横的，往中心收的力纵向更强一点，星图自然摊成横向的椭圆
-      const gravity = ideal * 0.022
+      // 往中心收的力：摊得越开的方向收得越轻
+      const gravity = ideal * 0.03
       for (let i = 0; i < count; i += 1) {
-        dx[i] -= xs[i] * gravity / (LAYOUT_ASPECT * LAYOUT_ASPECT)
-        dy[i] -= ys[i] * gravity
+        dx[i] -= xs[i] * gravity / (AXIS_SPREAD[0] * AXIS_SPREAD[0])
+        dy[i] -= ys[i] * gravity / (AXIS_SPREAD[1] * AXIS_SPREAD[1])
+        dz[i] -= zs[i] * gravity / (AXIS_SPREAD[2] * AXIS_SPREAD[2])
       }
 
       const stepLimit = maxStep * temperature
       for (let i = 0; i < count; i += 1) {
-        const length = Math.sqrt(dx[i] * dx[i] + dy[i] * dy[i])
+        const length = Math.sqrt(dx[i] * dx[i] + dy[i] * dy[i] + dz[i] * dz[i])
         if (length < 1e-9) continue
-        const step = Math.min(length, stepLimit)
-        xs[i] += (dx[i] / length) * step
-        ys[i] += (dy[i] / length) * step
+        const step = Math.min(length, stepLimit) / length
+        xs[i] += dx[i] * step
+        ys[i] += dy[i] * step
+        zs[i] += dz[i] * step
       }
     }
   }
@@ -471,13 +637,14 @@
     const source = (Array.isArray(playlists) ? playlists : []).filter((playlist) => playlist && playlist.id !== undefined)
     const count = source.length
     if (!count) {
-      return { nodes: [], links: [], bounds: { minX: 0, minY: 0, maxX: 0, maxY: 0 } }
+      return { nodes: [], links: [] }
     }
 
     const { stats, artistDisplayNames } = collectPlaylistStats(source)
     const { similarity, artistIdf } = buildSimilarity(stats)
     const radii = stats.map((stat) => radiusForTrackCount(stat.trackCount))
     const rankedNeighbors = stats.map((_, index) => rankNeighbors(similarity, count, index))
+    const styles = detectStyles(stats, rankedNeighbors)
 
     const edgeMap = new Map()
     rankedNeighbors.forEach((ranked, index) => {
@@ -493,50 +660,54 @@
     })
     const edges = [...edgeMap.values()]
 
-    const xs = new Float64Array(count)
-    const ys = new Float64Array(count)
+    const points = [new Float64Array(count), new Float64Array(count), new Float64Array(count)]
     const previous = options.previousPositions instanceof Map ? options.previousPositions : null
-    const hasPrevious = stats.map((stat) => Boolean(previous && previous.has(stat.id)))
+    const hasPrevious = stats.map((stat) => {
+      const position = previous && previous.get(stat.id)
+      return Boolean(position && Number.isFinite(position.x) && Number.isFinite(position.y) && Number.isFinite(position.z))
+    })
     const coverage = hasPrevious.filter(Boolean).length / count
     const warmStart = coverage >= WARM_START_COVERAGE
 
     if (warmStart) {
       // 上次排好的位置接着用，新歌单落在最像它的那颗旁边，只做小幅调整。
-      // 这样加一张歌单不会让整张图换个样。
+      // 这样加一张歌单不会让整片星空换个样。
       stats.forEach((stat, index) => {
         if (!hasPrevious[index]) return
         const position = previous.get(stat.id)
-        xs[index] = Number(position.x) || 0
-        ys[index] = Number(position.y) || 0
+        points[0][index] = position.x
+        points[1][index] = position.y
+        points[2][index] = position.z
       })
       stats.forEach((stat, index) => {
         if (hasPrevious[index]) return
         const anchor = rankedNeighbors[index].find((neighbor) => hasPrevious[neighbor.index])
         const angle = ((index * 137.5) % 360) * (Math.PI / 180)
-        const baseX = anchor ? xs[anchor.index] : 0
-        const baseY = anchor ? ys[anchor.index] : 0
         const offset = anchor ? radii[index] + radii[anchor.index] + 12 : 0
-        xs[index] = baseX + Math.cos(angle) * offset
-        ys[index] = baseY + Math.sin(angle) * offset
+        points[0][index] = (anchor ? points[0][anchor.index] : 0) + Math.cos(angle) * offset
+        points[1][index] = (anchor ? points[1][anchor.index] : 0) + Math.sin(angle) * offset
+        points[2][index] = (anchor ? points[2][anchor.index] : 0) + Math.sin(angle * 2) * offset * 0.5
       })
-    } else if (count > 2) {
+    } else if (count > 3) {
       const initial = computeInitialPositions(similarity, count)
       const averageRadius = radii.reduce((sum, radius) => sum + radius, 0) / count
-      const spread = (averageRadius * 2.4 + 26) * Math.sqrt(count) * 1.6
-      for (let index = 0; index < count; index += 1) {
-        xs[index] = initial.xs[index] * spread * LAYOUT_ASPECT
-        ys[index] = initial.ys[index] * spread
+      const spread = (averageRadius * 2.4 + 26) * Math.cbrt(count) * 2.2
+      for (let axis = 0; axis < 3; axis += 1) {
+        for (let index = 0; index < count; index += 1) {
+          points[axis][index] = initial[axis][index] * spread * AXIS_SPREAD[axis]
+        }
       }
-    } else if (count === 2) {
-      xs[0] = -40
-      xs[1] = 40
+    } else {
+      for (let index = 0; index < count; index += 1) {
+        points[0][index] = (index - (count - 1) / 2) * 90
+        points[1][index] = (index % 2) * 30
+      }
     }
 
     // settled：这些位置就是同一份歌单上次排出来的，原样沿用，重开应用星球不会挪窝
     if (!(options.settled && coverage === 1)) {
       runForceLayout({
-        xs,
-        ys,
+        points,
         radii,
         edges,
         iterations: warmStart ? WARM_ITERATIONS : FULL_ITERATIONS,
@@ -544,20 +715,17 @@
       })
     }
 
-    let centerX = 0
-    let centerY = 0
-    for (let index = 0; index < count; index += 1) {
-      centerX += xs[index] / count
-      centerY += ys[index] / count
-    }
+    const center = points.map((axis) => axis.reduce((sum, value) => sum + value, 0) / count)
 
     const nodes = stats.map((stat, index) => ({
       id: stat.id,
       name: stat.name,
       trackCount: stat.trackCount,
-      x: xs[index] - centerX,
-      y: ys[index] - centerY,
+      x: points[0][index] - center[0],
+      y: points[1][index] - center[1],
+      z: points[2][index] - center[2],
       r: radii[index],
+      style: styles[index],
       neighbors: rankedNeighbors[index]
         .slice(0, TOOLTIP_NEIGHBOR_COUNT)
         .filter((neighbor) => neighbor.score >= TOOLTIP_MIN_SCORE)
@@ -588,31 +756,38 @@
       }
     })
 
-    const bounds = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity }
-    for (const node of nodes) {
-      bounds.minX = Math.min(bounds.minX, node.x - node.r)
-      bounds.minY = Math.min(bounds.minY, node.y - node.r)
-      bounds.maxX = Math.max(bounds.maxX, node.x + node.r)
-      bounds.maxY = Math.max(bounds.maxY, node.y + node.r)
-    }
-
-    return { nodes, links, bounds }
+    return { nodes, links }
   }
 
-  // 星球表面的“地点”：歌单里第 index 首歌在单位圆盘上的位置。
-  // 沿一条从中心往外绕的螺旋等距排开，所以顺序播放时飞船是一站挨一站地绕着走，不会满星球乱跳。
-  const SURFACE_FILL = 0.88
+  // 星球表面的“地点”：歌单里第 index 首歌在单位球面上的位置。
+  // 沿一条螺旋从星球的一头绕到另一头、等距排开，所以顺序播放时飞船是一站挨一站地绕着星球走，不会满星球乱跳。
+  // 螺旋的起点不放在极点，而是放在北纬 35° 上：从歌单开头播时镜头正对着起点，
+  // 对着极点看条纹星球是一圈圈靶心，斜着看才是条纹，星环也是个好看的椭圆。
+  const SPIRAL_TILT = (55 * Math.PI) / 180
+  const SPIRAL_COS = Math.cos(SPIRAL_TILT)
+  const SPIRAL_SIN = Math.sin(SPIRAL_TILT)
   function surfacePoint(index, total) {
-    if (total <= 1) return { x: 0, y: 0 }
-    const t = index + 0.5
-    const distance = Math.sqrt(t / total) * SURFACE_FILL
-    const angle = 2 * Math.sqrt(Math.PI * t)
-    return { x: Math.cos(angle) * distance, y: Math.sin(angle) * distance }
+    let along = 1
+    let sideX = 0
+    let sideZ = 0
+    if (total > 1) {
+      along = 1 - (2 * (index + 0.5)) / total
+      const polar = Math.acos(along)
+      const azimuth = Math.sqrt(Math.PI * total) * polar
+      const ring = Math.sqrt(Math.max(0, 1 - along * along))
+      sideX = Math.cos(azimuth) * ring
+      sideZ = Math.sin(azimuth) * ring
+    }
+    return {
+      x: sideX * SPIRAL_COS + along * SPIRAL_SIN,
+      y: along * SPIRAL_COS - sideX * SPIRAL_SIN,
+      z: sideZ,
+    }
   }
 
-  // 相邻两个地点之间的间隔（同样以星球半径为 1）
+  // 相邻两个地点之间的间隔（星球半径为 1）
   function surfaceSpacing(total) {
-    return total <= 1 ? SURFACE_FILL : SURFACE_FILL * Math.sqrt(Math.PI / total)
+    return total <= 1 ? 2 : Math.sqrt((4 * Math.PI) / total)
   }
 
   // 歌单内容没变就不用重算：id、歌曲数、更新时间拼成一个签名。
@@ -630,5 +805,5 @@
     return `${(playlists || []).length}-${(hash >>> 0).toString(36)}`
   }
 
-  return { buildGalaxy, buildSignature, radiusForTrackCount, surfacePoint, surfaceSpacing }
+  return { buildGalaxy, buildSignature, radiusForTrackCount, surfacePoint, surfaceSpacing, STYLES }
 })

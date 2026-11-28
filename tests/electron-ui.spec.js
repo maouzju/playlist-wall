@@ -13,6 +13,8 @@ const GALAXY_PAGE_URL = `file:///${rendererPath}?mock=1&galaxy=1`
 
 test.use({
   viewport: { width: 1440, height: 960 },
+  // 3D 歌单星图要 WebGL；无头浏览器里用软件渲染
+  launchOptions: { args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] },
 })
 
 async function waitForWall(page, url = PAGE_URL) {
@@ -3335,102 +3337,162 @@ test('track context menu can send a song to AI for similar recommendations', asy
   await expect(page.locator('#ai-running-line')).toBeVisible()
 })
 
-test('playlist galaxy lays out playlists, enters a planet, plays from a spot and jumps back to the wall', async ({ page }) => {
-  const settleGalaxy = async () => {
-    await page.waitForFunction(() => galaxyRuntime.view && !galaxyRuntime.view.isAnimating())
+test.describe('playlist galaxy', () => {
+  const settleGalaxy = async (page) => {
+    await page.waitForFunction(() => galaxyRuntime.view && !galaxyRuntime.view.isAnimating(), null, { timeout: 30000 })
   }
 
-  await waitForWall(page, GALAXY_PAGE_URL)
-  await page.click('#galaxy-btn')
-  await expect(page.locator('#galaxy-view')).toHaveClass(/is-open/)
-  await expect(page.locator('#galaxy-btn')).toHaveAttribute('aria-pressed', 'true')
-  await expect(page.locator('#galaxy-hint')).toContainText('点星球进去')
-  await settleGalaxy()
+  test('lays out playlists in 3D by similarity, styles planets by genre, plays from a spot and jumps back to the wall', async ({ page }) => {
+    await waitForWall(page, GALAXY_PAGE_URL)
+    // three.js 不在启动时加载
+    expect(await page.evaluate(() => typeof window.THREE)).toBe('undefined')
 
-  // 同一组的歌单挨着，不同组的离得远
-  const distances = await page.evaluate(() => {
-    const positions = galaxyRuntime.view.getPositions()
-    const between = (left, right) => Math.hypot(positions.get(left).x - positions.get(right).x, positions.get(left).y - positions.get(right).y)
-    return { sameGroup: between(300, 301), otherGroup: between(300, 331), count: positions.size }
+    await page.click('#galaxy-btn')
+    await expect(page.locator('#galaxy-view')).toHaveClass(/is-open/)
+    await expect(page.locator('#galaxy-btn')).toHaveAttribute('aria-pressed', 'true')
+    await settleGalaxy(page)
+    await expect(page.locator('#galaxy-hint')).toContainText('点星球飞过去')
+    await expect(page.locator('#galaxy-empty')).toBeHidden()
+
+    // 同一组的歌单挨着，不同组的离得远；整片星空有纵深
+    const layout = await page.evaluate(() => {
+      const positions = galaxyRuntime.view.getPositions()
+      const between = (left, right) => {
+        const a = positions.get(left)
+        const b = positions.get(right)
+        return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z)
+      }
+      const depths = [...positions.values()].map((point) => point.z)
+      return {
+        count: positions.size,
+        sameGroup: between(300, 301),
+        otherGroup: between(300, 331),
+        depth: Math.max(...depths) - Math.min(...depths),
+      }
+    })
+    expect(layout.count).toBe(30)
+    expect(layout.sameGroup).toBeLessThan(layout.otherGroup)
+    expect(layout.depth).toBeGreaterThan(60)
+
+    // 星球长什么样跟着歌单风格走
+    expect(await page.evaluate(() => [300, 310, 320, 330, 340, 350].map((id) => galaxyRuntime.view.getStyle(id).id)))
+      .toEqual(['jazz', 'classical', 'rock', 'electronic', 'folk', 'anime'])
+
+    // 挑一颗没被别的星球挡住的爵士星球
+    const planet = await page.evaluate(() => [300, 301, 302, 303, 304]
+      .map((id) => ({ id, ...galaxyRuntime.view.getScreenPoint(id) }))
+      .find((point) => !point.occluded))
+    expect(planet).toBeTruthy()
+    const planetName = `爵士 ${planet.id - 299}`
+
+    // 悬停：说明它是什么星球、最像谁
+    await page.mouse.move(planet.x, planet.y)
+    await expect(page.locator('#galaxy-tooltip')).toBeVisible()
+    await expect(page.locator('#galaxy-tooltip .galaxy-tip__name')).toHaveText(planetName)
+    await expect(page.locator('#galaxy-tooltip .galaxy-tip__meta')).toContainText('爵士 · 气态星球')
+    await expect(page.locator('#galaxy-tooltip .galaxy-tip__peer').first()).toContainText('爵士')
+
+    // 点星球飞过去
+    await page.mouse.click(planet.x, planet.y)
+    await settleGalaxy(page)
+    await expect(page.locator('#galaxy-planet-bar')).toBeVisible()
+    await expect(page.locator('#galaxy-planet-name')).toHaveText(planetName)
+    await expect(page.locator('#galaxy-planet-meta')).toContainText('气态星球')
+    expect(await page.evaluate(() => galaxyRuntime.view.getEnteredId())).toBe(planet.id)
+    await expect(page.locator('#galaxy-hint')).toContainText('点一个地点')
+
+    // 把一首歌转到正面，点它：从那首歌开始播，飞船落在这颗星球上
+    const trackId = planet.id * 1000 + 3
+    await page.evaluate(({ id, trackId }) => galaxyRuntime.view.faceSpot(id, trackId), { id: planet.id, trackId })
+    await settleGalaxy(page)
+    await page.waitForTimeout(900)
+    const spot = await page.evaluate(({ id, trackId }) => galaxyRuntime.view.getSpotScreenPoint(id, trackId), { id: planet.id, trackId })
+    expect(spot).toBeTruthy()
+    await page.mouse.click(spot.x, spot.y)
+    await page.waitForFunction(({ id, trackId }) => state.currentTrackId === trackId && state.queuePlaylistId === id, { id: planet.id, trackId })
+    await settleGalaxy(page)
+    expect(await page.evaluate(() => {
+      const ship = galaxyRuntime.view.getShip()
+      return { visible: ship.visible, playlistId: ship.playlistId, trackId: ship.trackId }
+    })).toEqual({ visible: true, playlistId: planet.id, trackId })
+    expect(await page.evaluate(() => getGalaxyUpcomingTrackIds().slice(0, 2))).toEqual([trackId + 1, trackId + 2])
+
+    // 下一首：飞船飞到下一个地点
+    const before = await page.evaluate(() => galaxyRuntime.view.getShip())
+    await page.evaluate(() => nextTrack({ fromEnded: false }))
+    await page.waitForFunction((trackId) => galaxyRuntime.view.getShip().trackId === trackId && !galaxyRuntime.view.isAnimating(), trackId + 1)
+    const after = await page.evaluate(() => galaxyRuntime.view.getShip())
+    expect(Math.hypot(after.x - before.x, after.y - before.y, after.z - before.z)).toBeGreaterThan(0.5)
+
+    // 换一颗星球播：镜头跟着飞船过去
+    await page.evaluate(() => void playFromPlaylist(331, 331002))
+    await page.waitForFunction(() => galaxyRuntime.view.getEnteredId() === 331 && !galaxyRuntime.view.isAnimating(), null, { timeout: 30000 })
+    await expect(page.locator('#galaxy-planet-name')).toHaveText('电子 2')
+    await expect(page.locator('#galaxy-planet-meta')).toContainText('霓虹星球')
+
+    // Esc 先回星图
+    await page.keyboard.press('Escape')
+    await page.waitForFunction(() => galaxyRuntime.view.getEnteredId() === null)
+    await expect(page.locator('#galaxy-view')).toHaveClass(/is-open/)
+    await expect(page.locator('#galaxy-planet-bar')).toBeHidden()
+
+    // 再进去，从星球跳回歌单墙
+    await settleGalaxy(page)
+    await page.evaluate(() => galaxyRuntime.view.enterPlanet(331))
+    await settleGalaxy(page)
+    await page.click('#galaxy-open-wall-btn')
+    await expect(page.locator('#galaxy-view')).not.toHaveClass(/is-open/)
+    await expect(page.locator('.playlist-card[data-playlist-id="331"]')).toBeInViewport()
+
+    // 再按一次 Esc 关掉星图；切分区也会关
+    await page.click('#galaxy-btn')
+    await expect(page.locator('#galaxy-view')).toHaveClass(/is-open/)
+    await page.keyboard.press('Escape')
+    await expect(page.locator('#galaxy-view')).not.toHaveClass(/is-open/)
+    await page.click('#galaxy-btn')
+    await page.click('#tab-subscribed')
+    await expect(page.locator('#galaxy-view')).not.toHaveClass(/is-open/)
+    await expect(page.locator('#galaxy-btn')).toHaveAttribute('aria-pressed', 'false')
   })
-  expect(distances.count).toBe(30)
-  expect(distances.sameGroup).toBeLessThan(distances.otherGroup)
 
-  // 悬停：说明它最像谁
-  const planet = await page.evaluate(() => galaxyRuntime.view.getScreenPoint(300))
-  await page.mouse.move(planet.x, planet.y)
-  await expect(page.locator('#galaxy-tooltip')).toBeVisible()
-  await expect(page.locator('#galaxy-tooltip .galaxy-tip__name')).toHaveText('爵士 1')
-  await expect(page.locator('#galaxy-tooltip .galaxy-tip__peer').first()).toContainText('爵士')
+  test('can be rotated by dragging and dims planets that do not match the search', async ({ page }) => {
+    await waitForWall(page, GALAXY_PAGE_URL)
+    await page.click('#galaxy-btn')
+    await settleGalaxy(page)
 
-  // 点星球进去
-  await page.mouse.click(planet.x, planet.y)
-  await settleGalaxy()
-  await expect(page.locator('#galaxy-planet-bar')).toBeVisible()
-  await expect(page.locator('#galaxy-planet-name')).toHaveText('爵士 1')
-  expect(await page.evaluate(() => galaxyRuntime.view.getEnteredId())).toBe(300)
+    // 拖动是旋转：星球在屏幕上的位置变了，在星空里的位置没变
+    const pick = () => page.evaluate(() => ({
+      screen: galaxyRuntime.view.getScreenPoint(300),
+      world: galaxyRuntime.view.getPositions().get(300),
+    }))
+    const beforeDrag = await pick()
+    const box = await page.locator('#galaxy-overlay').boundingBox()
+    await page.mouse.move(box.x + 8, box.y + box.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(box.x + 208, box.y + box.height / 2 + 40, { steps: 6 })
+    await page.mouse.up()
+    const afterDrag = await pick()
+    expect(Math.hypot(afterDrag.screen.x - beforeDrag.screen.x, afterDrag.screen.y - beforeDrag.screen.y)).toBeGreaterThan(10)
+    expect(afterDrag.world).toEqual(beforeDrag.world)
+    expect(await page.evaluate(() => galaxyRuntime.view.getEnteredId())).toBe(null)
 
-  // 点一个地点：从那首歌开始播，飞船落在这颗星球上
-  const spot = await page.evaluate(() => galaxyRuntime.view.getSpotScreenPoint(300, 300003))
-  await page.mouse.click(spot.x, spot.y)
-  await page.waitForFunction(() => state.currentTrackId === 300003 && state.queuePlaylistId === 300)
-  await settleGalaxy()
-  expect(await page.evaluate(() => {
-    const ship = galaxyRuntime.view.getShip()
-    return ship.visible && ship.playlistId === 300 && ship.trackId === 300003
-  })).toBe(true)
-  expect(await page.evaluate(() => getGalaxyUpcomingTrackIds().slice(0, 2))).toEqual([300004, 300005])
+    const calls = await page.evaluate(() => {
+      const seen = []
+      const original = galaxyRuntime.view.setHighlight
+      galaxyRuntime.view.setHighlight = (ids) => {
+        seen.push(ids ? [...ids].sort() : null)
+        original(ids)
+      }
+      window.__galaxyHighlightCalls = seen
+      return seen.length
+    })
+    expect(calls).toBe(0)
 
-  // 换一颗星球播：镜头跟着飞船过去
-  await page.evaluate(() => void playFromPlaylist(331, 331002))
-  await page.waitForFunction(() => galaxyRuntime.view.getEnteredId() === 331 && !galaxyRuntime.view.isAnimating())
-  await expect(page.locator('#galaxy-planet-name')).toHaveText('电子 2')
+    await page.fill('#search-input', '爵士小品 2-')
+    await page.waitForFunction(() => window.__galaxyHighlightCalls.some((ids) => ids && ids.length === 1 && ids[0] === 301))
+    await expect(page.locator('#galaxy-view')).toHaveClass(/is-open/)
 
-  // Esc 先回星图
-  await page.keyboard.press('Escape')
-  await page.waitForFunction(() => galaxyRuntime.view.getEnteredId() === null)
-  await expect(page.locator('#galaxy-view')).toHaveClass(/is-open/)
-  await expect(page.locator('#galaxy-planet-bar')).toBeHidden()
-
-  // 再进去，从星球跳回歌单墙
-  await page.evaluate(() => galaxyRuntime.view.enterPlanet(331))
-  await settleGalaxy()
-  await page.click('#galaxy-open-wall-btn')
-  await expect(page.locator('#galaxy-view')).not.toHaveClass(/is-open/)
-  await expect(page.locator('.playlist-card[data-playlist-id="331"]')).toBeInViewport()
-
-  // 再按一次 Esc 关掉星图；切分区也会关
-  await page.click('#galaxy-btn')
-  await expect(page.locator('#galaxy-view')).toHaveClass(/is-open/)
-  await page.keyboard.press('Escape')
-  await expect(page.locator('#galaxy-view')).not.toHaveClass(/is-open/)
-  await page.click('#galaxy-btn')
-  await page.click('#tab-subscribed')
-  await expect(page.locator('#galaxy-view')).not.toHaveClass(/is-open/)
-  await expect(page.locator('#galaxy-btn')).toHaveAttribute('aria-pressed', 'false')
-})
-
-test('playlist galaxy dims planets that do not match the search', async ({ page }) => {
-  await waitForWall(page, GALAXY_PAGE_URL)
-  await page.click('#galaxy-btn')
-  await page.waitForFunction(() => galaxyRuntime.view && !galaxyRuntime.view.isAnimating())
-
-  const calls = await page.evaluate(() => {
-    const seen = []
-    const original = galaxyRuntime.view.setHighlight
-    galaxyRuntime.view.setHighlight = (ids) => {
-      seen.push(ids ? [...ids].sort() : null)
-      original(ids)
-    }
-    window.__galaxyHighlightCalls = seen
-    return seen.length
+    await page.fill('#search-input', '')
+    await page.waitForFunction(() => window.__galaxyHighlightCalls.at(-1) === null)
   })
-  expect(calls).toBe(0)
-
-  await page.fill('#search-input', '爵士小品 2-')
-  await page.waitForFunction(() => window.__galaxyHighlightCalls.some((ids) => ids && ids.length === 1 && ids[0] === 301))
-  await expect(page.locator('#galaxy-view')).toHaveClass(/is-open/)
-
-  await page.fill('#search-input', '')
-  await page.waitForFunction(() => window.__galaxyHighlightCalls.at(-1) === null)
 })
