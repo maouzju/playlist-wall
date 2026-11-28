@@ -5114,7 +5114,36 @@ function normalizeConcertTicketSources(event) {
 
 function normalizeArtistNameForConcertMatch(name = '') {
   return normalizeQuery(name)
-    .replace(/[\s\u3000??.?'??"??_\-??:?,?;?/\\|??()\[\]??{}<>??]+/g, '')
+    .replace(/[\s\u3000"'\u201c\u201d\u2018\u2019\u00b7\u30fb\u2022._\-\u2014\u2013:\uff1a,\uff0c;\uff1b/\\|\u3001!?\uff01\uff1f()[\]\uff08\uff09\u3010\u3011{}\u300a\u300b<>]+/g, '')
+}
+
+// V.A. / 群星 这类合辑占位名不是真实歌手，缩写后只剩 "va" 之类，会子串命中大量演出标题。
+const CONCERT_PLACEHOLDER_ARTIST_NAMES = new Set([
+  'va', 'vas', 'various', 'variousartist', 'variousartists', 'unknown', 'unknownartist', 'anonymous',
+  '\u7fa4\u661f', '\u534e\u8bed\u7fa4\u661f', '\u6b27\u7f8e\u7fa4\u661f', '\u65e5\u97e9\u7fa4\u661f',
+  '\u672a\u77e5', '\u672a\u77e5\u6b4c\u624b', '\u672a\u77e5\u827a\u4eba', '\u4f5a\u540d',
+])
+
+function isConcertPlaceholderArtistName(normalizedName = '') {
+  return CONCERT_PLACEHOLDER_ARTIST_NAMES.has(normalizedName)
+}
+
+// 纯英文短名（如 "eli"、"mew"）子串匹配很容易误伤，要求至少 4 个字符才允许包含匹配。
+function canConcertArtistNameSubstringMatch(normalizedName = '') {
+  return /^[\x00-\x7f]+$/.test(normalizedName)
+    ? normalizedName.length >= 4
+    : normalizedName.length >= CONCERT_ARTIST_TITLE_MATCH_MIN_LENGTH
+}
+
+function concertArtistNamesMatch(left = '', right = '') {
+  if (!left || !right || isConcertPlaceholderArtistName(left) || isConcertPlaceholderArtistName(right)) {
+    return false
+  }
+  if (left === right) {
+    return true
+  }
+  return (canConcertArtistNameSubstringMatch(right) && left.includes(right))
+    || (canConcertArtistNameSubstringMatch(left) && right.includes(left))
 }
 
 function getConcertArtistKeys(event) {
@@ -5137,7 +5166,8 @@ function eventTitleMatchesConcertArtist(event, entry) {
   const artistName = normalizeArtistNameForConcertMatch(entry?.name || '')
   return Boolean(
     titleText
-    && artistName.length >= CONCERT_ARTIST_TITLE_MATCH_MIN_LENGTH
+    && !isConcertPlaceholderArtistName(artistName)
+    && canConcertArtistNameSubstringMatch(artistName)
     && titleText.includes(artistName)
   )
 }
@@ -5157,7 +5187,7 @@ function getConcertArtistMatchEntries(event) {
     const entryName = normalizeArtistNameForConcertMatch(entry.name || '')
     const keyMatched = entryKey && artistKeys.has(entryKey)
     const nameMatched = entryName
-      && artistNameTokens.some((name) => name === entryName || name.includes(entryName) || entryName.includes(name))
+      && artistNameTokens.some((name) => concertArtistNamesMatch(name, entryName))
     const titleMatched = eventTitleMatchesConcertArtist(event, entry)
 
     if (!keyMatched && !nameMatched && !titleMatched) {
@@ -5177,7 +5207,8 @@ function getConcertArtistMatchEntries(event) {
 
 function getConcertFavoriteArtistEntries() {
   return [...state.artistPlaylistEntriesByKey.values()]
-    .filter((entry) => entry?.trackMap?.size)
+    .filter((entry) => entry?.trackMap?.size
+      && !isConcertPlaceholderArtistName(normalizeArtistNameForConcertMatch(entry.name || '')))
     .map((entry) => {
       const trackStats = getArtistTrackStats(entry)
       const artistStats = computeArtistImportance(entry, trackStats)

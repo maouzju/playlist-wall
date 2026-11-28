@@ -1168,6 +1168,21 @@ test('filters concert events to library artists before display', () => {
   assert.deepEqual(filtered.map((event) => event.eventId), ['favorite-id', 'favorite-title'])
 })
 
+test('placeholder artists like V.A. never match concert events and short latin names need exact match', () => {
+  const events = [
+    { eventId: 'festival', title: 'Nova Festival 2026', artists: [{ id: 0, name: 'Nova Twins' }] },
+    { eventId: 'va-show', title: 'V.A. 群星演唱会', artists: [{ id: 0, name: '群星' }] },
+    { eventId: 'eli', title: "Eli's Ladder 2026 中国巡演", artists: [{ id: 0, name: "Eli's Ladder" }] },
+  ]
+
+  assert.deepEqual(__testing.normalizeConcertFilterArtistEntries({ artists: ['V.A.', 'Various Artists', '群星'] }), [])
+  assert.deepEqual(
+    __testing.filterConcertEventsByArtists(events, { artists: ['V.A.', "eli's ladder", 'Eli'] }).map((event) => event.eventId),
+    ['eli']
+  )
+  assert.deepEqual(__testing.filterConcertEventsByArtists(events, { artists: ['Eli'] }), [])
+})
+
 test('extracts showstart list data from minified nuxt payload with variable references', () => {
   const html = '<script>window.__NUXT__=(function(a,b,c,Y,Z){return {layout:"default",data:[{listData:[{id:308312,title:"椅子乐团 十周年巡演",isExclusive:c,performers:"椅子乐团\\u002FEli\'s Ladder",showTime:"2026\\u002F10\\u002F16 20:00",siteName:Z,cityName:Y}],timeOption:[{id:a,name:"今天"}]}]}}(1,2,false,"深圳","CH8-LIVEHOUSE"));</script>'
 

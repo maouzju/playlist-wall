@@ -835,6 +835,23 @@ function normalizeConcertArtistNameForMatch(input) {
     .replace(/[\s\u3000"'“”‘’·・•._\-—–:：,，;；/\\|、!?！？()[\]（）【】{}《》<>]+/g, '')
 }
 
+// V.A. / 群星 这类合辑占位名不是真实歌手，缩写后只剩 "va" 之类，会子串命中大量演出标题。
+const CONCERT_PLACEHOLDER_ARTIST_NAMES = new Set([
+  'va', 'vas', 'various', 'variousartist', 'variousartists', 'unknown', 'unknownartist', 'anonymous',
+  '群星', '华语群星', '欧美群星', '日韩群星',
+  '未知', '未知歌手', '未知艺人', '佚名',
+])
+
+function isConcertPlaceholderArtistName(normalizedName) {
+  return CONCERT_PLACEHOLDER_ARTIST_NAMES.has(String(normalizedName || ''))
+}
+
+// 纯英文短名（如 "eli"、"mew"）子串匹配很容易误伤，要求至少 4 个字符才允许包含匹配。
+function canConcertArtistNameSubstringMatch(normalizedName) {
+  const name = String(normalizedName || '')
+  return /^[\x00-\x7f]+$/.test(name) ? name.length >= 4 : name.length >= 2
+}
+
 function normalizeConcertFilterArtistEntries(options = {}) {
   const rawArtists = [
     ...asArray(options?.artistEntries),
@@ -852,7 +869,7 @@ function normalizeConcertFilterArtistEntries(options = {}) {
       : firstNonEmptyString(artist?.name, artist?.artistName)
     const id = Number(typeof artist === 'object' ? (artist?.id || artist?.artistId || 0) : 0)
     const key = id > 0 ? `id:${Math.trunc(id)}` : `name:${normalizeConcertArtistNameForMatch(name)}`
-    if ((!name && id <= 0) || seen.has(key)) {
+    if ((!name && id <= 0) || seen.has(key) || isConcertPlaceholderArtistName(normalizeConcertArtistNameForMatch(name))) {
       return []
     }
     seen.add(key)
@@ -875,19 +892,24 @@ function concertEventMatchesFilterArtist(event, artist) {
   }
 
   const artistName = String(artist.normalizedName || normalizeConcertArtistNameForMatch(artist.name || '')).trim()
-  if (!artistName || artistName.length < 2) {
+  if (!artistName || artistName.length < 2 || isConcertPlaceholderArtistName(artistName)) {
     return false
   }
 
   const eventArtistNames = eventArtists
     .map((entry) => normalizeConcertArtistNameForMatch(entry.name))
-    .filter((name) => name.length >= 2)
-  if (eventArtistNames.some((name) => name === artistName || name.includes(artistName) || artistName.includes(name))) {
+    .filter((name) => name.length >= 2 && !isConcertPlaceholderArtistName(name))
+  const artistCanSubstringMatch = canConcertArtistNameSubstringMatch(artistName)
+  if (eventArtistNames.some((name) =>
+    name === artistName
+    || (artistCanSubstringMatch && name.includes(artistName))
+    || (canConcertArtistNameSubstringMatch(name) && artistName.includes(name))
+  )) {
     return true
   }
 
   const titleText = normalizeConcertArtistNameForMatch([event.title, event.name].join(' '))
-  return Boolean(titleText && titleText.includes(artistName))
+  return Boolean(titleText && artistCanSubstringMatch && titleText.includes(artistName))
 }
 
 function filterConcertEventsByArtists(events, options = {}) {
@@ -2414,6 +2436,7 @@ class NeteaseService {
           cookie: this.cookie,
           id: songId,
           level,
+          ua: PLAYBACK_SOURCE_USER_AGENT,
         }, requestOptions)
       } catch (error) {
         if (
@@ -2440,7 +2463,6 @@ class NeteaseService {
       if (!fallbackSource && data) {
         fallbackSource = normalizeSongSource(data, level)
       }
-          ua: PLAYBACK_SOURCE_USER_AGENT,
     }
 
     return fallbackSource || normalizeSongSource(null, levels[levels.length - 1] || 'standard')
@@ -3191,7 +3213,7 @@ class NeteaseService {
       .map(stripHtml)
       .filter((keyword) => {
         const key = normalizeConcertLookupText(keyword)
-        if (!key || seenKeywords.has(key)) {
+        if (!key || seenKeywords.has(key) || isConcertPlaceholderArtistName(normalizeConcertArtistNameForMatch(keyword))) {
           return false
         }
         seenKeywords.add(key)
