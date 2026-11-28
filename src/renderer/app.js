@@ -10057,29 +10057,10 @@ function resolveTrackContextMenuState(target) {
   const recommendationRow = target.closest('.recommendation-row[data-playlist-id][data-track-id]')
   if (recommendationRow) {
     clearTrackSelection()
-    const playlistId = Number(recommendationRow.getAttribute('data-playlist-id'))
-    const trackId = Number(recommendationRow.getAttribute('data-track-id'))
-    const playlist = getPlaylistById(playlistId)
-    const recommendationState = ensureRecommendationState(playlistId)
-    const track = recommendationState.tracks.find((item) => item.id === trackId)
-      || recommendationState.poolTracks.find((item) => item.id === trackId)
-
-    if (!playlist || !track) {
-      return null
-    }
-
-    return {
-      canRemove: false,
-      artistExploreTargets: getArtistExploreContextTargets(track),
-      artistTargets: getArtistContextTargets(track),
-      keepSource: true,
-      playlistId,
-      sourceType: 'recommendation',
-      track,
-      trackId,
-      transferLabel: '\u52a0\u5165\u5230',
-      transferTargets: getRecommendedTransferTargets(track),
-    }
+    return buildRecommendationContextMenuState(
+      Number(recommendationRow.getAttribute('data-playlist-id')),
+      Number(recommendationRow.getAttribute('data-track-id'))
+    )
   }
 
   const row = target.closest('[data-play-track]')
@@ -10093,11 +10074,41 @@ function resolveTrackContextMenuState(target) {
   const playlist = getPlaylistById(playlistId)
   const tracks = getSelectedPlaylistTracks(playlistId)
   const track = tracks[0] || playlist?.tracks.find((item) => item.id === trackId)
+  return buildPlaylistTrackContextMenuState(playlist, track, tracks, trackId)
+}
+
+function buildRecommendationContextMenuState(playlistId, trackId) {
+  const playlist = getPlaylistById(playlistId)
+  const recommendationState = ensureRecommendationState(playlistId)
+  const track = recommendationState.tracks.find((item) => item.id === trackId)
+    || recommendationState.poolTracks.find((item) => item.id === trackId)
 
   if (!playlist || !track) {
     return null
   }
 
+  return {
+    canRemove: false,
+    artistExploreTargets: getArtistExploreContextTargets(track),
+    artistTargets: getArtistContextTargets(track),
+    keepSource: true,
+    playlistId,
+    sourceType: 'recommendation',
+    track,
+    trackId,
+    transferLabel: '\u52a0\u5165\u5230',
+    transferTargets: getRecommendedTransferTargets(track),
+  }
+}
+
+function buildPlaylistTrackContextMenuState(playlist, track, selectedTracks = [], clickedTrackId = 0) {
+  if (!playlist || !track) {
+    return null
+  }
+
+  const playlistId = playlist.id
+  const trackId = clickedTrackId || track.id
+  const tracks = selectedTracks
   const keepSource = !isOwnedPlaylist(playlist) || isLikedPlaylist(playlist)
   const importedReadOnly = isImportedReadOnlyPlaylist(playlist)
   return {
@@ -10437,6 +10448,7 @@ async function focusPlaylistCardInTab(tab, playlistId, options = {}) {
 async function jumpToArtistPlaylistFromContextMenu(artistPlaylistId, artistKey = '') {
   const sourceTrackId = Number(renderRuntime.contextMenuTrack?.trackId || 0)
   closeContextMenu()
+  closeGalaxyView()
 
   const normalizedArtistKey = normalizeQuery(artistKey)
   const targetPlaylistId = Number(artistPlaylistId || state.artistPlaylistIdByKey.get(normalizedArtistKey) || 0)
@@ -10461,6 +10473,7 @@ async function jumpToArtistPlaylistFromContextMenu(artistPlaylistId, artistKey =
 
 async function searchArtistCommunityPlaylistsFromContextMenu(searchQuery = '', artistKey = '', artistId = 0, seedTrackId = 0) {
   closeContextMenu()
+  closeGalaxyView()
 
   const normalizedQuery = String(searchQuery || '').trim()
   if (!normalizedQuery) {
@@ -16823,6 +16836,7 @@ function ensureGalaxyView() {
       getTracks: getGalaxySurfaceTracks,
       onPlayTrack: (playlistId, trackId) => void playFromPlaylist(playlistId, trackId),
       onPlayMoon: (playlistId, trackId) => void playRecommendedTrack(playlistId, trackId),
+      onContextMenu: openGalaxyTrackContextMenu,
       onEnterChange: (node) => {
         if (node) requestGalaxyMoons(node.id)
         renderGalaxyPlanetBar(node)
@@ -16834,6 +16848,22 @@ function ensureGalaxyView() {
     galaxyRuntime.unsupported = true
   }
   return galaxyRuntime.view
+}
+
+// 星球上的地点 / 卫星右键：弹歌单墙里同一套菜单（加入到、移出歌单、置顶……）
+function openGalaxyTrackContextMenu({ playlistId, trackId, moon, clientX, clientY }) {
+  hideAlbumHoverPreview()
+  const playlist = getPlaylistById(playlistId)
+  const track = playlist?.tracks.find((item) => item.id === trackId)
+  const context = moon
+    ? buildRecommendationContextMenuState(playlistId, trackId)
+    : buildPlaylistTrackContextMenuState(playlist, track, [], trackId)
+  if (!context) {
+    closeContextMenu()
+    return
+  }
+  renderRuntime.contextMenuTrack = context
+  openContextMenu(clientX, clientY)
 }
 
 function getGalaxySurfaceTracks(playlistId) {
@@ -17097,7 +17127,7 @@ function renderGalaxyPlanetBar(node) {
     refs.galaxyOpenWallBtn.disabled = subscribing
     return
   }
-  refs.galaxyHint.textContent = '点一个地点，从那首歌开始播 · 点旁边的卫星，试听还没收进来的相似歌曲 · Esc 回星图'
+  refs.galaxyHint.textContent = '点一个地点，从那首歌开始播 · 右键一首歌有更多操作 · 点旁边的卫星，试听还没收进来的相似歌曲 · Esc 回星图'
   refs.galaxyPlanetMeta.innerHTML = `${formatNumber(node.trackCount)} 首 · ${renderGalaxyStyleLabel(node.style)}`
   refs.galaxyOpenWallBtn.textContent = '在歌单墙里看'
   refs.galaxyOpenWallBtn.disabled = false
@@ -17258,7 +17288,7 @@ function openGalaxyView() {
   refs.galaxyView.setAttribute('aria-hidden', 'false')
   refs.galaxyBtn.classList.add('is-active')
   refs.galaxyBtn.setAttribute('aria-pressed', 'true')
-  renderGalaxyPlanetBar(null)
+  renderGalaxyPlanetBar(galaxyRuntime.view?.getEnteredNode() || null)
   void loadGalaxyGuests()
   startGalaxyMoonPump()
   void loadGalaxyEngine().then((loaded) => {
@@ -17296,9 +17326,9 @@ function closeGalaxyView() {
   refs.galaxyBtn.classList.remove('is-active')
   refs.galaxyBtn.setAttribute('aria-pressed', 'false')
   refs.galaxyTooltip.classList.add('hidden')
-  // 关了就不再画；下次打开从全景看起
+  closeContextMenu()
+  // 关了就不再画；镜头停在原地，下次打开回到离开时的位置（双击空白处才回全景）
   galaxyRuntime.view?.setActive(false)
-  galaxyRuntime.view?.fit({ animate: false })
 }
 
 function toggleGalaxyView() {

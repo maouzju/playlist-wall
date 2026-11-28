@@ -3448,12 +3448,61 @@ test.describe('playlist galaxy', () => {
     // 再按一次 Esc 关掉星图；切分区也会关
     await page.click('#galaxy-btn')
     await expect(page.locator('#galaxy-view')).toHaveClass(/is-open/)
+    // 重新打开回到刚才离开的地方：还停在那颗星球跟前，Esc 先回星图、再按一次才关
+    await expect(page.locator('#galaxy-planet-name')).toHaveText('电子 2')
+    await page.keyboard.press('Escape')
+    await page.waitForFunction(() => galaxyRuntime.view.getEnteredId() === null)
     await page.keyboard.press('Escape')
     await expect(page.locator('#galaxy-view')).not.toHaveClass(/is-open/)
     await page.click('#galaxy-btn')
     await page.click('#tab-subscribed')
     await expect(page.locator('#galaxy-view')).not.toHaveClass(/is-open/)
     await expect(page.locator('#galaxy-btn')).toHaveAttribute('aria-pressed', 'false')
+  })
+
+  test('reopening keeps the last camera position, and right-clicking a spot opens the track menu', async ({ page }) => {
+    await waitForWall(page, GALAXY_PAGE_URL)
+    await page.click('#galaxy-btn')
+    await settleGalaxy(page)
+
+    const planet = await page.evaluate(() => [300, 301, 302, 303, 304]
+      .map((id) => ({ id, ...galaxyRuntime.view.getScreenPoint(id) }))
+      .find((point) => !point.occluded))
+    expect(planet).toBeTruthy()
+    await page.evaluate((id) => galaxyRuntime.view.enterPlanet(id), planet.id)
+    await settleGalaxy(page)
+    const trackId = planet.id * 1000 + 3
+    await page.evaluate(({ id, trackId }) => galaxyRuntime.view.faceSpot(id, trackId), { id: planet.id, trackId })
+    await settleGalaxy(page)
+    await page.waitForTimeout(900)
+
+    // 关掉再打开：还在这颗星球跟前，星球信息条也在
+    await page.click('#galaxy-btn')
+    await expect(page.locator('#galaxy-view')).not.toHaveClass(/is-open/)
+    await page.click('#galaxy-btn')
+    await expect(page.locator('#galaxy-view')).toHaveClass(/is-open/)
+    await settleGalaxy(page)
+    expect(await page.evaluate(() => galaxyRuntime.view.getEnteredId())).toBe(planet.id)
+    await expect(page.locator('#galaxy-planet-bar')).toBeVisible()
+    await expect(page.locator('#galaxy-planet-name')).toHaveText(`爵士 ${planet.id - 299}`)
+
+    // 右键一个地点：弹出歌单墙里那套菜单，有移出歌单
+    await page.waitForTimeout(900)
+    const spot = await page.evaluate(({ id, trackId }) => galaxyRuntime.view.getSpotScreenPoint(id, trackId), { id: planet.id, trackId })
+    expect(spot).toBeTruthy()
+    await page.mouse.move(spot.x, spot.y)
+    await page.mouse.click(spot.x, spot.y, { button: 'right' })
+    await expect(page.locator('#context-menu')).toBeVisible()
+    await expect(page.locator('#context-remove-track-btn')).toBeVisible()
+    await expect(page.locator('#context-menu')).toBeInViewport()
+    // 右键没有顺手把歌播起来
+    expect(await page.evaluate(() => state.currentTrackId)).not.toBe(trackId)
+
+    // 点移出歌单：这首歌从歌单里没了
+    await page.click('#context-remove-track-btn')
+    await page.waitForFunction(({ id, trackId }) => !getPlaylistById(id).tracks.some((track) => track.id === trackId), { id: planet.id, trackId })
+    await expect(page.locator('#context-menu')).toBeHidden()
+    await expect(page.locator('#galaxy-view')).toHaveClass(/is-open/)
   })
 
   test('shows unsaved similar songs as moons and recommended playlists as unknown planets', async ({ page }) => {

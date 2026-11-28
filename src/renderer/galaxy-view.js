@@ -2284,8 +2284,11 @@
       requestFrame()
     }
 
+    let rightDragged = false
+
     function handlePointerDown(event) {
       if (event.button !== 0 && event.button !== 2) return
+      if (event.button === 2) rightDragged = false
       pointer = {
         id: event.pointerId,
         pan: event.button === 2,
@@ -2338,6 +2341,7 @@
       if (!pointer || pointer.id !== event.pointerId) return
       const finished = pointer
       pointer = null
+      if (finished.pan) rightDragged = finished.dragging
       if (overlay.hasPointerCapture(event.pointerId)) overlay.releasePointerCapture(event.pointerId)
       if (finished.dragging || finished.pan || event.type === 'pointercancel') {
         updateHover(event.clientX, event.clientY)
@@ -2379,7 +2383,21 @@
       fit({ resetOrientation: true })
     }
 
-    const handleContextMenu = (event) => event.preventDefault()
+    // 右键按住拖是平移；没拖动、直接松开才算“在这个点上点右键”
+    const handleContextMenu = (event) => {
+      event.preventDefault()
+      if (rightDragged || !options.onContextMenu) return
+      const moon = pickMoon(event.clientX, event.clientY)
+      if (moon) {
+        options.onContextMenu({ playlistId: moon.playlistId, trackId: moon.trackId, moon: true, clientX: event.clientX, clientY: event.clientY })
+        return
+      }
+      const node = pickNode(event.clientX, event.clientY)
+      const spot = node ? pickSpot(event.clientX, event.clientY, node) : null
+      if (spot) {
+        options.onContextMenu({ playlistId: spot.playlistId, trackId: spot.trackId, moon: false, clientX: event.clientX, clientY: event.clientY })
+      }
+    }
     const handleVisibility = () => {
       lastFrameTime = 0
       if (active && !document.hidden) requestFrame()
@@ -2422,6 +2440,7 @@
         if (active) requestFrame()
       },
       getEnteredId: () => enteredId,
+      getEnteredNode: () => (enteredId !== null ? nodes.get(enteredId) || null : null),
       getPositions: () => new Map([...nodes.values()].map((node) => [node.id, { x: node.tx, y: node.ty, z: node.tz }])),
       getStyle: (id) => nodes.get(id)?.style || null,
       // 下面几个给自动化测试用：某颗星球 / 某个地点在窗口里的坐标
