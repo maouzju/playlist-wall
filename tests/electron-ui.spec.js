@@ -3400,7 +3400,7 @@ test.describe('playlist galaxy', () => {
     await expect(page.locator('#galaxy-planet-name')).toHaveText(planetName)
     await expect(page.locator('#galaxy-planet-meta')).toContainText('唱片星球')
     expect(await page.evaluate(() => galaxyRuntime.view.getEnteredId())).toBe(planet.id)
-    await expect(page.locator('#galaxy-hint')).toContainText('点一个地点')
+    await expect(page.locator('#galaxy-hint')).toContainText('隆起来的地貌')
 
     // 把一首歌转到正面，点它：从那首歌开始播，飞船落在这颗星球上
     const trackId = planet.id * 1000 + 3
@@ -3458,6 +3458,54 @@ test.describe('playlist galaxy', () => {
     await page.click('#tab-subscribed')
     await expect(page.locator('#galaxy-view')).not.toHaveClass(/is-open/)
     await expect(page.locator('#galaxy-btn')).toHaveAttribute('aria-pressed', 'false')
+  })
+
+  test('can hide playlist sources, and roaming picks a track from another planet', async ({ page }) => {
+    await waitForWall(page, GALAXY_PAGE_URL)
+    await page.click('#galaxy-btn')
+    await settleGalaxy(page)
+
+    const total = await page.evaluate(() => galaxyRuntime.view.getPositions().size)
+    expect(total).toBeGreaterThan(2)
+    const sourceChip = page.locator('[data-galaxy-source]')
+    await expect(sourceChip).toHaveCount(4)
+    for (const chip of await sourceChip.all()) {
+      await expect(chip).toHaveAttribute('aria-pressed', 'true')
+    }
+
+    // 关掉演示歌单所在的来源：星球数变少；再打开回来
+    const hidden = await page.evaluate(() => {
+      const tabs = new Set(getGalaxyPlaylists().map((playlist) => getPlaylistTab(playlist)))
+      return [...tabs][0]
+    })
+    await page.click(`[data-galaxy-source="${hidden}"]`)
+    await expect(page.locator(`[data-galaxy-source="${hidden}"]`)).toHaveAttribute('aria-pressed', 'false')
+    await page.waitForFunction((count) => galaxyRuntime.view.getPositions().size < count, total)
+    await page.click(`[data-galaxy-source="${hidden}"]`)
+    await page.waitForFunction((count) => galaxyRuntime.view.getPositions().size === count, total)
+
+    // 漫游：换到另一颗星球，不会又选回当前这张
+    await expect(page.locator('#galaxy-roam-btn')).toHaveAttribute('aria-pressed', 'false')
+    await page.click('#galaxy-roam-btn')
+    await expect(page.locator('#galaxy-roam-btn')).toHaveAttribute('aria-pressed', 'true')
+    const picked = await page.evaluate(() => {
+      state.queuePlaylistId = 300
+      const seen = new Set()
+      let ok = true
+      for (let round = 0; round < 12; round += 1) {
+        const calls = []
+        const saved = playFromPlaylist
+        // eslint-disable-next-line no-global-assign
+        playFromPlaylist = (playlistId, trackId) => { calls.push({ playlistId, trackId }) }
+        ok = playGalaxyRoamTrack() && ok
+        playFromPlaylist = saved
+        for (const call of calls) seen.add(call.playlistId)
+      }
+      return { ok, seen: [...seen] }
+    })
+    expect(picked.ok).toBe(true)
+    expect(picked.seen.length).toBeGreaterThan(0)
+    expect(picked.seen).not.toContain(300)
   })
 
   test('reopening keeps the last camera position, and right-clicking a spot opens the track menu', async ({ page }) => {
@@ -3536,7 +3584,7 @@ test.describe('playlist galaxy', () => {
     await page.evaluate(() => galaxyRuntime.view.enterPlanet(300))
     await settleGalaxy(page)
     await page.waitForFunction(() => galaxyRuntime.view.getMoonTrackIds(300).length === 4, null, { timeout: 30000 })
-    await expect(page.locator('#galaxy-hint')).toContainText('点旁边的卫星')
+    await expect(page.locator('#galaxy-hint')).toContainText('隆起来的地貌')
     const moonIds = await page.evaluate(() => galaxyRuntime.view.getMoonTrackIds(300))
     expect(await page.evaluate(() => state.recommendations.get(300).tracks.map((track) => track.id))).toEqual(moonIds)
 

@@ -199,6 +199,14 @@
           </div>
           <button class="galaxy-bar-btn" id="galaxy-open-wall-btn" type="button">在歌单墙里看</button>
         </div>
+        <div id="galaxy-filter-bar" class="galaxy-filter-bar" role="group" aria-label="星图显示哪些歌单">
+          <button class="galaxy-chip" type="button" data-galaxy-source="owned" aria-pressed="true">我创建的</button>
+          <button class="galaxy-chip" type="button" data-galaxy-source="subscribed" aria-pressed="true">收藏的</button>
+          <button class="galaxy-chip" type="button" data-galaxy-source="spotify" aria-pressed="true">Spotify</button>
+          <button class="galaxy-chip" type="button" data-galaxy-source="guests" aria-pressed="true">未知星球</button>
+          <span class="galaxy-chip-divider" aria-hidden="true"></span>
+          <button class="galaxy-chip" type="button" id="galaxy-roam-btn" aria-pressed="false" title="一首歌放完后，随机飞去另一颗星球接着放">漫游</button>
+        </div>
         <div id="galaxy-tooltip" class="galaxy-tooltip hidden"></div>
         <div id="galaxy-empty" class="galaxy-empty hidden">
           <div class="empty-title" id="galaxy-empty-title">歌单不到两张，排不出星图</div>

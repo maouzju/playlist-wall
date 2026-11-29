@@ -15,6 +15,7 @@
   const CAMERA_LONG_MS = 1250
   const SHIP_HOP_MS = 680
   const SHIP_FLIGHT_MS = 1250
+  const TRAIL_POINTS = 28
   const FOV = 38
   const TAN_V = Math.tan((FOV * Math.PI) / 360)
   const DEFAULT_YAW = 0
@@ -179,11 +180,12 @@
     scene.add(ship.group)
 
     const trail = new THREE.Line(
-      new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(new Float32Array(6), 3)),
+      new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(new Float32Array(TRAIL_POINTS * 3), 3)),
       new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false })
     )
     trail.frustumCulled = false
     trail.visible = false
+    const trailPoints = []
     scene.add(trail)
 
     // 远处的星星：绝大多数又小又暗，只有少数几颗亮的；一半沿一条斜着的银河带聚拢，天空才有疏有密
@@ -238,23 +240,53 @@
       const accent = new THREE.MeshStandardMaterial({ color: 0xff5a3c, roughness: 0.6, metalness: 0, flatShading: true, side: THREE.DoubleSide })
       const outline = new THREE.MeshBasicMaterial({ color: 0x05060a, side: THREE.BackSide })
 
-      const body = new THREE.ConeGeometry(0.3, 1.6, 12)
+      // 小火箭：鼓肚子的机身 + 一对后掠翼 + 尾翼 + 驾驶舱，船头朝 +Z
+      const body = new THREE.LatheGeometry([
+        new THREE.Vector2(0, -0.8),
+        new THREE.Vector2(0.15, -0.78),
+        new THREE.Vector2(0.23, -0.55),
+        new THREE.Vector2(0.27, -0.1),
+        new THREE.Vector2(0.21, 0.4),
+        new THREE.Vector2(0.1, 0.72),
+        new THREE.Vector2(0, 0.9),
+      ], 14)
       body.rotateX(Math.PI / 2)
       const wings = new THREE.BufferGeometry()
       wings.setAttribute('position', new THREE.BufferAttribute(new Float32Array([
-        0, 0, 0.25, 0.8, 0, -0.8, 0, 0, -0.5,
-        0, 0, 0.25, 0, 0, -0.5, -0.8, 0, -0.8,
-        0, 0, -0.1, 0, 0.5, -0.8, 0, 0, -0.62,
+        // 右翼 / 左翼：贴着机身，向后掠
+        0.18, 0, 0.2, 1.05, 0, -0.72, 0.2, 0, -0.5,
+        -0.18, 0, 0.2, -0.2, 0, -0.5, -1.05, 0, -0.72,
+        // 尾翼
+        0, 0.2, -0.25, 0, 0.66, -0.82, 0, 0.18, -0.68,
       ]), 3))
       wings.computeVertexNormals()
 
       // 外面套一层放大的黑壳当描边，压在亮色星球上也看得清
       const bodyOutline = new THREE.Mesh(body, outline)
-      bodyOutline.scale.setScalar(1.22)
+      bodyOutline.scale.setScalar(1.2)
       const wingOutline = new THREE.Mesh(wings, new THREE.MeshBasicMaterial({ color: 0x05060a, side: THREE.DoubleSide }))
-      wingOutline.scale.setScalar(1.14)
-      wingOutline.position.y = -0.03
-      group.add(bodyOutline, wingOutline, new THREE.Mesh(body, hull), new THREE.Mesh(wings, accent))
+      wingOutline.scale.setScalar(1.12)
+      wingOutline.position.y = -0.02
+      const canopy = new THREE.Mesh(
+        new THREE.SphereGeometry(1, 12, 8),
+        new THREE.MeshStandardMaterial({ color: 0x59c8ff, emissive: 0x1b78b8, roughness: 0.25, metalness: 0.2 })
+      )
+      canopy.scale.set(0.13, 0.12, 0.3)
+      canopy.position.set(0, 0.2, 0.3)
+      const nozzle = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.12, 0.16, 0.16, 10),
+        new THREE.MeshStandardMaterial({ color: 0x3a3f4c, roughness: 0.6, metalness: 0.3, flatShading: true })
+      )
+      nozzle.rotation.x = Math.PI / 2
+      nozzle.position.z = -0.84
+      const flame = new THREE.Mesh(
+        new THREE.ConeGeometry(0.1, 0.7, 8),
+        new THREE.MeshBasicMaterial({ color: 0x8fe4ff, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false })
+      )
+      flame.rotation.x = -Math.PI / 2
+      flame.position.z = -1.2
+      group.add(bodyOutline, wingOutline, new THREE.Mesh(body, hull), new THREE.Mesh(wings, accent), canopy, nozzle, flame)
+      group.userData.flame = flame
 
       const glowCanvas = document.createElement('canvas')
       glowCanvas.width = 64
@@ -1510,6 +1542,9 @@
           ship.flight = {
             kind: changedPlanet ? 'flight' : 'hop',
             from: ship.pos.clone(),
+            // 起飞那一刻船头和船腹朝哪：飞的过程中从这里慢慢转到飞行方向，再转到落地姿势
+            fromForward: new THREE.Vector3(0, 0, 1).applyQuaternion(ship.group.quaternion),
+            fromUp: new THREE.Vector3(0, 1, 0).applyQuaternion(ship.group.quaternion),
             start: performance.now(),
             duration: changedPlanet ? SHIP_FLIGHT_MS : SHIP_HOP_MS,
             camera: follow ? cameraAnimation : null,
@@ -1521,6 +1556,14 @@
     }
 
     const shipTarget = { pos: new THREE.Vector3(), up: new THREE.Vector3(), forward: new THREE.Vector3(), size: 1, node: null }
+    const shipArcUp = new THREE.Vector3()
+    const shipFlightDir = new THREE.Vector3()
+    const shipForward = new THREE.Vector3()
+    const shipUpBlend = new THREE.Vector3()
+    const smoothstep = (edge0, edge1, value) => {
+      const t = clamp01((value - edge0) / (edge1 - edge0))
+      return t * t * (3 - 2 * t)
+    }
 
     // 飞船该在哪：拉远时绕着星球转，推近后停在正在播的那首歌上空、船头对着下一站
     function computeShipTarget() {
@@ -1590,6 +1633,7 @@
 
       const previousPos = v4.copy(ship.pos)
       let forward = target.forward
+      let flightUp = null
       if (ship.flight && !ship.snap) {
         const flight = ship.flight
         let progress = (now - flight.start) / flight.duration
@@ -1622,21 +1666,37 @@
           }
           const lift = node.r * 0.16 * Math.sin(Math.PI * eased) * node.surfaceAlpha * Math.min(1, angle * 2)
           ship.pos.copy(center).addScaledVector(a.normalize(), radiusA + (radiusB - radiusA) * eased + lift)
+          if (previousPos.distanceToSquared(ship.pos) > 1e-10) {
+            forward = v2.copy(ship.pos).sub(previousPos).normalize()
+          }
         } else {
+          // 星球之间：起点到终点的连线上再抬出一道弧，不是贴着直线硬飞
+          const dist = flight.from.distanceTo(target.pos)
           ship.pos.lerpVectors(flight.from, target.pos, eased)
+          shipArcUp.copy(flight.fromUp).add(target.up).normalize()
+          ship.pos.addScaledVector(shipArcUp, dist * 0.14 * Math.sin(Math.PI * eased))
+
+          // 姿态分三段：起飞朝向 → 朝着目的地 → 落地姿势，每段都是渐变，不会突然一拧
+          shipFlightDir.copy(target.pos).sub(ship.pos)
+          if (shipFlightDir.lengthSq() < 1e-8) shipFlightDir.copy(target.forward)
+          shipFlightDir.normalize()
+          shipForward.copy(flight.fromForward)
+            .lerp(shipFlightDir, smoothstep(0, 0.25, eased))
+            .lerp(target.forward, smoothstep(0.72, 1, eased))
+          if (shipForward.lengthSq() < 1e-8) shipForward.copy(shipFlightDir)
+          forward = shipForward.normalize()
+          flightUp = shipUpBlend.copy(flight.fromUp).lerp(target.up, smoothstep(0.1, 0.9, eased)).normalize()
         }
 
-        if (previousPos.distanceToSquared(ship.pos) > 1e-10) {
-          forward = v2.copy(ship.pos).sub(previousPos).normalize()
-        }
         if (progress >= 1) ship.flight = null
       } else {
         ship.pos.copy(target.pos)
       }
 
       // 船头朝前，船腹朝星球
+      const shipUp = flightUp || target.up
       const axisZ = v1.copy(forward)
-      const axisY = v3.copy(target.up).addScaledVector(axisZ, -target.up.dot(axisZ))
+      const axisY = v3.copy(shipUp).addScaledVector(axisZ, -shipUp.dot(axisZ))
       if (axisY.lengthSq() < 1e-6) axisY.set(0, 1, 0)
       axisY.normalize()
       const axisX = v2.crossVectors(axisY, axisZ).normalize()
@@ -1655,11 +1715,27 @@
       const flying = ship.flight && ship.flight.kind === 'flight'
       trail.visible = Boolean(flying)
       if (flying) {
+        // 尾迹是飞船最近走过的一串点，跟着弧线弯，不是一条直线
+        trailPoints.push(ship.pos.x, ship.pos.y, ship.pos.z)
+        if (trailPoints.length > TRAIL_POINTS * 3) trailPoints.splice(0, 3)
         const attribute = trail.geometry.getAttribute('position')
-        attribute.setXYZ(0, ship.flight.from.x, ship.flight.from.y, ship.flight.from.z)
-        attribute.setXYZ(1, ship.pos.x, ship.pos.y, ship.pos.z)
+        const count = trailPoints.length / 3
+        for (let index = 0; index < count; index += 1) {
+          attribute.setXYZ(index, trailPoints[index * 3], trailPoints[index * 3 + 1], trailPoints[index * 3 + 2])
+        }
         attribute.needsUpdate = true
+        trail.geometry.setDrawRange(0, count)
         trail.material.opacity = 0.75 * (1 - clamp01(ship.flight.progress))
+      } else if (trailPoints.length) {
+        trailPoints.length = 0
+      }
+      // 火焰：播放时一抖一抖，飞行时拉长
+      const flame = ship.group.userData.flame
+      if (flame) {
+        const boost = flying ? 1.7 : 1
+        const length = playback.playing ? boost * (0.85 + 0.15 * Math.sin(now * 0.05)) : 0.001
+        flame.scale.set(1, length, 1)
+        flame.position.z = -0.85 - 0.35 * length
       }
       return Boolean(ship.flight)
     }

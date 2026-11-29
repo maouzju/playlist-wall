@@ -19,6 +19,24 @@ const THEME_STORAGE_KEY = 'playlist-wall-theme'
 const SETTINGS_STORAGE_KEY = 'playlist-wall-settings'
 const SESSION_LAYOUT_STORAGE_KEY = 'playlist-wall-session-layout'
 const GALAXY_STORAGE_KEY = 'playlist-wall-galaxy-layout'
+const GALAXY_PREFS_KEY = 'playlist-wall-galaxy-prefs'
+const GALAXY_SOURCE_KEYS = ['owned', 'subscribed', 'spotify', 'guests']
+
+// 星图显示哪些来源的歌单、要不要随机漫游：记在本机，下次打开还是这样
+function loadGalaxyPrefs() {
+  const sources = Object.fromEntries(GALAXY_SOURCE_KEYS.map((key) => [key, true]))
+  const roam = false
+  try {
+    const stored = JSON.parse(window.localStorage.getItem(GALAXY_PREFS_KEY) || 'null')
+    if (stored && typeof stored === 'object') {
+      for (const key of GALAXY_SOURCE_KEYS) {
+        if (stored.sources && stored.sources[key] === false) sources[key] = false
+      }
+      // 漫游不记：每次启动都是关的，免得忘了开着、歌莫名其妙跳歌单
+    }
+  } catch {}
+  return { sources, roam }
+}
 const GALAXY_REFRESH_DELAY_MS = 400
 const GALAXY_ROUTE_STOPS = 6
 // 星图上最多放几颗未知星球（推荐来的、还没收藏的歌单）
@@ -413,7 +431,7 @@ const state = {
   settings: loadStoredSettings(),
   uiSession: loadUiSessionState(),
   layout: { columns: 1 },
-  galaxy: { open: false, guestPlaylists: [] },
+  galaxy: { open: false, guestPlaylists: [], ...loadGalaxyPrefs() },
   localPlayCounts: new Map(),
   cloudPlayCounts: new Map(),
   combinedPlayCounts: new Map(),
@@ -2795,6 +2813,8 @@ function cacheRefs() {
   refs.galaxyPlanetName = document.getElementById('galaxy-planet-name')
   refs.galaxyPlanetMeta = document.getElementById('galaxy-planet-meta')
   refs.galaxyBackBtn = document.getElementById('galaxy-back-btn')
+  refs.galaxyFilterBar = document.getElementById('galaxy-filter-bar')
+  refs.galaxyRoamBtn = document.getElementById('galaxy-roam-btn')
   refs.galaxyOpenWallBtn = document.getElementById('galaxy-open-wall-btn')
   refs.galaxyMoonBar = document.getElementById('galaxy-moon-bar')
   refs.galaxyMoonText = document.getElementById('galaxy-moon-text')
@@ -3235,6 +3255,7 @@ function bindEvents() {
   refs.audio.addEventListener('ended', () => {
     maybeRecordCurrentTrackPlay({ force: true })
     if (state.repeat === 'one') return playQueueIndex(state.queueIndex)
+    if (state.galaxy.roam && state.queueMode === 'playlist' && playGalaxyRoamTrack()) return
     nextTrack({ fromEnded: true })
   })
   refs.audio.addEventListener('error', () => {
@@ -16775,7 +16796,62 @@ const galaxyRuntime = {
 }
 
 function getGalaxyPlaylists() {
-  return [...state.playlists, ...state.spotifyPlaylists]
+  return [...state.playlists, ...state.spotifyPlaylists].filter((playlist) => {
+    const tab = getPlaylistTab(playlist)
+    return state.galaxy.sources[tab] !== false
+  })
+}
+
+function saveGalaxyPrefs() {
+  try {
+    window.localStorage.setItem(GALAXY_PREFS_KEY, JSON.stringify({
+      sources: state.galaxy.sources,
+    }))
+  } catch {}
+}
+
+function renderGalaxyFilterBar() {
+  for (const button of refs.galaxyFilterBar.querySelectorAll('[data-galaxy-source]')) {
+    button.setAttribute('aria-pressed', String(state.galaxy.sources[button.dataset.galaxySource] !== false))
+  }
+  refs.galaxyRoamBtn.setAttribute('aria-pressed', String(state.galaxy.roam))
+}
+
+function toggleGalaxySource(key) {
+  if (!GALAXY_SOURCE_KEYS.includes(key)) {
+    return
+  }
+  state.galaxy.sources[key] = state.galaxy.sources[key] === false
+  saveGalaxyPrefs()
+  renderGalaxyFilterBar()
+  // 藏起来的歌单不该再被播放队列或搜索高亮牵着走
+  galaxyRuntime.playbackKey = ''
+  refreshGalaxyView()
+}
+
+function toggleGalaxyRoam() {
+  state.galaxy.roam = !state.galaxy.roam
+  renderGalaxyFilterBar()
+  showToast(state.galaxy.roam ? '漫游已开启：一首放完后飞去另一颗星球' : '漫游已关闭')
+}
+
+// 漫游：一首歌放完，从星图里另一颗星球随机挑一首接着放。没有别的星球可去时返回 false，照常放下一首
+function playGalaxyRoamTrack() {
+  const currentId = Number(state.queuePlaylistId || 0)
+  const candidates = getGalaxyPlaylists().filter((playlist) =>
+    playlist.id !== currentId
+    && playlist.tracks.length
+    && !playlist.tracksError
+  )
+  if (!candidates.length) {
+    return false
+  }
+  const guests = getGalaxyGuestPlaylists()
+  const pool = [...candidates, ...guests.filter((guest) => guest.id !== currentId && !candidates.includes(guest))]
+  const playlist = pool[Math.floor(Math.random() * pool.length)]
+  const track = playlist.tracks[Math.floor(Math.random() * playlist.tracks.length)]
+  void playFromPlaylist(playlist.id, track.id)
+  return true
 }
 
 function loadGalaxyLayout() {
@@ -16883,6 +16959,9 @@ function getGalaxySurfaceTracks(playlistId) {
 // ---- 未知星球 ----
 
 function getGalaxyGuestPlaylists() {
+  if (state.galaxy.sources.guests === false) {
+    return []
+  }
   return state.galaxy.guestPlaylists
     .filter((playlist) => playlist.tracks.length && !isExplorePlaylistSubscribed(playlist))
     .slice(0, GALAXY_GUEST_LIMIT)
@@ -17169,7 +17248,7 @@ function renderGalaxyPlanetBar(node) {
     refs.galaxyOpenWallBtn.disabled = subscribing
     return
   }
-  refs.galaxyHint.textContent = '点一个地点，从那首歌开始播 · 隆起来的地貌是这里你最常听的歌，听得越多越高 · 右键一首歌有更多操作 · 点旁边的卫星，试听相似的歌 · Esc 回星图'
+  refs.galaxyHint.textContent = '隆起来的地貌是这里你最常听的歌，听得越多越高'
   refs.galaxyPlanetMeta.innerHTML = `${formatNumber(node.trackCount)} 首 · ${renderGalaxyStyleLabel(node.style)}`
   refs.galaxyOpenWallBtn.textContent = '在歌单墙里看'
   refs.galaxyOpenWallBtn.disabled = false
@@ -17190,7 +17269,7 @@ function refreshGalaxyView({ animate = true } = {}) {
   refs.galaxyEmpty.classList.toggle('hidden', hasGalaxy)
   refs.galaxyHint.classList.toggle('hidden', !hasGalaxy)
   refs.galaxyEmptyTitle.textContent = view ? '歌单不到两张，排不出星图' : '这台电脑画不了 3D 星图'
-  refs.galaxyEmptyCopy.textContent = view ? '多建或者多收藏几张歌单再来。' : '显卡或驱动不支持 WebGL。'
+  refs.galaxyEmptyCopy.textContent = view ? '多建或者多收藏几张歌单，或者在左上角打开更多来源。' : '显卡或驱动不支持 WebGL。'
   if (!view) {
     return
   }
@@ -17408,6 +17487,12 @@ async function openGalaxyPlanetInWall() {
 function bindGalaxyEvents() {
   refs.galaxyBtn.addEventListener('click', toggleGalaxyView)
   refs.galaxyBackBtn.addEventListener('click', () => galaxyRuntime.view?.fit())
+  refs.galaxyFilterBar.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-galaxy-source]')
+    if (button) toggleGalaxySource(button.dataset.galaxySource)
+  })
+  refs.galaxyRoamBtn.addEventListener('click', toggleGalaxyRoam)
+  renderGalaxyFilterBar()
   refs.galaxyOpenWallBtn.addEventListener('click', () => void openGalaxyPlanetInWall())
   refs.galaxyMoonAddBtn.addEventListener('click', () => void addGalaxyAuditionMoon())
 }

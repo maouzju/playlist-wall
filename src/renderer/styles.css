@@ -3528,6 +3528,57 @@ body[data-theme="dark"] .comment-reply-author {
   transform: translateX(-50%);
 }
 
+.galaxy-filter-bar {
+  position: absolute;
+  top: calc(10px * var(--ui-scale));
+  left: calc(12px * var(--ui-scale));
+  display: flex;
+  align-items: center;
+  gap: calc(6px * var(--ui-scale));
+  padding: calc(4px * var(--ui-scale));
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+}
+
+.galaxy-chip {
+  border: 1px solid transparent;
+  border-radius: 999px;
+  padding: calc(4px * var(--ui-scale)) calc(10px * var(--ui-scale));
+  background: transparent;
+  color: var(--muted);
+  font-size: calc(12px * var(--ui-scale));
+  font-weight: 700;
+  line-height: 1.2;
+  white-space: nowrap;
+  text-decoration: line-through;
+  opacity: 0.7;
+}
+
+.galaxy-chip[aria-pressed="true"] {
+  border-color: var(--line);
+  color: var(--text);
+  text-decoration: none;
+  opacity: 1;
+}
+
+#galaxy-roam-btn {
+  text-decoration: none;
+  opacity: 1;
+}
+
+#galaxy-roam-btn[aria-pressed="true"] {
+  background: var(--text);
+  color: var(--bg, #0b0c10);
+}
+
+.galaxy-chip-divider {
+  width: 1px;
+  align-self: stretch;
+  margin: calc(3px * var(--ui-scale)) 0;
+  background: var(--line);
+}
+
 .galaxy-planet-bar {
   position: absolute;
   top: calc(10px * var(--ui-scale));
